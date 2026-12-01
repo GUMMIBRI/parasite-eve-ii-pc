@@ -184,7 +184,7 @@ pe_host_test(weapon_mp5a5_test MAIN tests/weapon_fire_test.c SOURCES tests/weapo
 pe_host_test(anim_cue_latch_test)
 pe_host_test(host_menu_probe SOURCES src/port/background_coverage.c src/port/model_cull.c INCLUDES include/decomp DEFINES __psyz SKIP_ASM LINK psyz STRIP)
 pe_host_test(scene_image_timeout_test INCLUDES include/decomp DEFINES __psyz SKIP_ASM LINK psyz STRIP)
-pe_host_test(background_coverage_test SOURCES src/port/background_coverage.c src/port/model_cull.c INCLUDES ${PSYZ_DIR}/psyz/include DEFINES __psyz)
+pe_host_test(background_coverage_test SOURCES src/port/background_coverage.c INCLUDES ${PSYZ_DIR}/psyz/include DEFINES __psyz)
 # video.h uses PsyZ public types; this test supplies stub renderer entry points.
 pe_host_test(background_pack_test SOURCES src/port/background_pack.c)
 pe_host_test(native_polygon_clip_probe DEFINES __psyz SKIP_ASM LINK psyz)

@@ -30,6 +30,18 @@ int main(int argc,char** argv)
     StoreImage(&all,(u_long*)before);
     peBackgroundSetWidescreen(atoi(argv[2]));
     peBackgroundDraw(pixels,0,buffer_y,0);
+    const char* movie=getenv("PE2_PROBE_MOVIE_FRAME");
+    if(movie) {
+        RECT patch={77,(short)(17+buffer_y),176,144};
+        static unsigned short motion[176*144];
+        file=fopen(movie,"rb");
+        if(!file || fread(motion,sizeof(*motion),176*144,file)!=176*144)return 2;
+        fclose(file);
+        LoadImage(&patch,(u_long*)motion);
+        DrawSync(0);
+        StoreImage(&all,(u_long*)before);
+        peBackgroundPresentMovie(buffer_y,77,17,176,144);
+    }
     DrawSync(0);Psyz_VideoVSync(0);
     StoreImage(&all,(u_long*)after);
     unsigned differences=0;for(unsigned i=0;i<1024*512;i++)differences+=before[i]!=after[i];
@@ -54,5 +66,5 @@ int main(int argc,char** argv)
         }
         if(peBackgroundConfigurePack("invalid\npath",1) || peBackgroundConfigurePack("",2))return 4;
     }
-    return !atoi(argv[2]) && differences?1:0;
+    return (!atoi(argv[2]) || movie) && differences?1:0;
 }

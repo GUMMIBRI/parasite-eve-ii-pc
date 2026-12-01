@@ -74,6 +74,8 @@ extern u8 gHostScratchpad[0x400];
  * pointers, so they cannot hold for structures that contain one; they are disabled in the
  * port. Disc records get their own, host-independent assertions as the data loader lands. */
 #ifdef __psyz
+/* psyz/assert.h may define STATIC_ASSERT first; this definition wins, as it always has. */
+#undef STATIC_ASSERT
 #define STATIC_ASSERT(cond, msg) typedef char static_assertion_##msg[1]
 #ifdef PE_SIZE_AUDIT
 #define STATIC_ASSERT_SIZEOF(type, size) typedef char static_assertion_sizeof_##type[(sizeof(type) == (size)) ? 1 : -1]

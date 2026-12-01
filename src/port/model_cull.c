@@ -13,7 +13,7 @@ typedef struct {
 } Link;
 
 static Link* links;
-static int   count, capacity, active, keep, minX, maxX, wide;
+static int   count, capacity, active, keep, minX, maxX, wide, screenLeft;
 
 void peModelCullSetWide(int enabled)
 {
@@ -23,6 +23,11 @@ void peModelCullSetWide(int enabled)
 void peModelCullBegin(void)
 {
     active = wide;
+    if (active) {
+        DRAWENV env;
+        GetDrawEnv(&env);
+        screenLeft = env.clip.x - env.ofs[0];
+    }
     count = keep = 0;
     minX = INT_MAX;
     maxX = INT_MIN;
@@ -63,7 +68,7 @@ void peModelCullLinked(void* head, void* packet)
         if (xs[i] < minX) minX = xs[i];
         if (xs[i] > maxX) maxX = xs[i];
     }
-    if (minX < SCREEN_WIDTH && maxX >= 0) {
+    if (minX < screenLeft + SCREEN_WIDTH && maxX >= screenLeft) {
         keep = 1; /* reaches into the original screen */
         return;
     }

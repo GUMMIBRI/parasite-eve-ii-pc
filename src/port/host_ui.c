@@ -33,7 +33,11 @@
 #include "port/crash_report.h"
 #define STBTT_STATIC
 #define STB_TRUETYPE_IMPLEMENTATION
+/* stb_truetype defines helpers this file does not call; keep the warning on for the rest of the port. */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
 #include "ui/stb_truetype.h"
+#pragma GCC diagnostic pop
 #include "ui/fonts/ibm_plex_sans.ttf.inc"
 #include "../../third_party/psyz/external/SDL/src/render/gpu/shaders/tri_texture.vert.spv.h"
 #include "../../third_party/psyz/external/SDL/src/render/gpu/shaders/tri_texture.vert.msl.h"
@@ -78,15 +82,81 @@ static void copyPath(char* dst,size_t cap,const char* src) {
     if(length<0||(size_t)length>=cap) fprintf(stderr,"[paths] truncated: %s\n",src);
 }
 static int requiredDisc, selectedDisc;
-static const char* const pages[]={"Graphics","Controls","Audio","Discs"};
+static const char* const pages[]={"Graphics","Controls","Audio","Discs","Mods"};
 static const char* const buttons[]={"L2","R2","L1","R1","Triangle","Circle","Cross","Square",
     "Select","L3","R3","Start","Up","Right","Down","Left"};
 static const char* configDir;
 static PsyzOverlayEventFilter_SDL3 previousFilter;
 static SDL_Window* uiWindow;
 
+#ifdef PE2_HD_BACKGROUNDS_ENABLED
+#include "hd_download.inc"
+static void checkHdDownload(void) {
+    if(!host_hd.thread)return;
+    snprintf(statusText,sizeof statusText,"%s %d%%",host_hd.verify_only?"Verifying":"Downloading",SDL_GetAtomicInt(&host_hd.progress));
+    s_overlayState.dirty=1;
+    if(!SDL_GetAtomicInt(&host_hd.done))return;
+    SDL_WaitThread(host_hd.thread,NULL);
+    host_hd.thread=NULL;
+    SDL_SetAtomicInt(&host_hd.busy,0);
+    if(host_hd.success && host_hd.result_activate) {
+        copyPath(hdPackPath,sizeof hdPackPath,host_hd.result_path);
+        copyPath(host_hd.active,sizeof host_hd.active,hdPackPath);
+        copyPath(host_hd.version,sizeof host_hd.version,host_hd.result_version);
+        copyPath(host_hd.archive_sha,sizeof host_hd.archive_sha,host_hd.result_sha);
+        hdEnabled=1;
+        peBackgroundConfigurePack(hdPackPath,1);
+        if(Psyz_VideoGetInternalResolution()<2)Psyz_VideoSetInternalResolution(2);
+    }
+    copyPath(statusText,sizeof statusText,host_hd.result_message);
+}
+static void startHdDownload(int verify) {
+    if(host_hd.thread) {
+        if(!verify)SDL_CompareAndSwapAtomicInt(&host_hd.cancel,0,1);
+        return;
+    }
+    if(verify)copyPath(host_hd.active,sizeof host_hd.active,hdPackPath);
+    host_hd.verify_only=verify;
+    SDL_SetAtomicInt(&host_hd.done,0);
+    SDL_SetAtomicInt(&host_hd.cancel,0);
+    SDL_SetAtomicInt(&host_hd.progress,0);
+    host_hd.thread=SDL_CreateThread(HdWorker,"HD backgrounds",NULL);
+    if(!host_hd.thread)copyPath(statusText,sizeof statusText,"Could not start background installer.");
+}
+static void stopHdDownload(void) {
+    if(host_hd.thread) {
+        SDL_CompareAndSwapAtomicInt(&host_hd.cancel,0,1);
+        SDL_WaitThread(host_hd.thread,NULL);
+    }
+    curl_global_cleanup();
+}
+static void initHdDownload(void) {
+    if(!HdPath(host_hd.root,sizeof host_hd.root,configDir,"mods/upscale") ||
+       !SDL_CreateDirectory(host_hd.root))return;
+    char pointer[4096];
+    if(HdPath(pointer,sizeof pointer,host_hd.root,"active.json")) {
+        cJSON* active=HdJsonFile(pointer,16384);
+        const char* directory=HdString(active,"directory"), *version=HdString(active,"version"), *sha=HdString(active,"sha256");
+        if(directory && version && HdHex(sha) && !strncmp(directory,host_hd.root,strlen(host_hd.root)) &&
+           directory[strlen(host_hd.root)]=='/') {
+            copyPath(host_hd.active,sizeof host_hd.active,directory);
+            copyPath(host_hd.version,sizeof host_hd.version,version);
+            copyPath(host_hd.archive_sha,sizeof host_hd.archive_sha,sha);
+            if(!*hdPackPath)copyPath(hdPackPath,sizeof hdPackPath,directory);
+        }
+        cJSON_Delete(active);
+    }
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    atexit(stopHdDownload);
+}
+#endif
+#define MOD_ROWS 4
+
+static int pageCount(void) { return HD_FEATURES ? 5 : 4; }
+
 static int rowCount(void) {
-    return s_overlayState.page==0?(HD_FEATURES?10:8):s_overlayState.page==2?1:s_overlayState.page==1?16:2;
+    if(s_overlayState.page==4)return MOD_ROWS;
+    return s_overlayState.page==0?8:s_overlayState.page==2?1:s_overlayState.page==1?16:2;
 }
 
 static int maxScroll(void) { int n=rowCount()-VISIBLE_ROWS; return n>0?n:0; }
@@ -137,6 +207,7 @@ static unsigned loadOptions(void) {
     snprintf(configPath,sizeof configPath,"%s/settings.ini",configDir);
     FILE* f=fopen(configPath,"r"); if(!f)return scale;
     int widescreen=0;
+    unsigned requestedScale=0;
     char line[8192];
     while(fgets(line,sizeof line,f)) {
         line[strcspn(line,"\r\n")]=0;
@@ -151,7 +222,7 @@ static unsigned loadOptions(void) {
         }
         char* end; long n=strtol(eq,&end,10); if(end==eq || *end)continue;
         if(!strcmp(line,"scale") && n>=1 && n<=8) {
-            if(Psyz_VideoSetInternalResolution((unsigned)n)==0)scale=(unsigned)n;
+            requestedScale=(unsigned)n;
         }
         else if(!strcmp(line,"aspect") && n>=0 && n<=1) Psyz_VideoSetAspectMode(n);
         else if(!strcmp(line,"widescreen") && n>=0 && n<=1) widescreen=(int)n;
@@ -170,6 +241,8 @@ static unsigned loadOptions(void) {
         else fprintf(stderr,"[settings] ignored unknown key: %s\n",line);
     }
     fclose(f);
+    /* Other video setters may flush pending renderer state during startup. */
+    if(requestedScale && Psyz_VideoSetInternalResolution(requestedScale)==0)scale=requestedScale;
     applyWidescreen(widescreen);
     return widescreen && scale<2?2:scale;
 }
@@ -395,27 +468,36 @@ static void chooseBackgroundPack(SDL_Window* window) {
 
 static void rowText(int row,char label[128],char value[256]) {
     value[0]=0;
-    if(s_overlayState.page==0) {
-        const char* labels[]={"Picture detail","Aspect ratio","Dithering","Geometry correction","Fullscreen","Antialiasing","Model filtering","Smooth lighting","HD backgrounds","Background pack"};
-        strcpy(label,labels[row]);
-        if(row==0)snprintf(value,256,"%ux",Psyz_VideoGetInternalResolution());
-        if(row==1)strcpy(value,peBackgroundGetWidescreen()?"Widescreen (16:9)":Psyz_VideoGetAspectMode()?"Square pixels":"Classic 4:3");
-        if(row==2)strcpy(value,Psyz_VideoGetDitheringMode()?"Off":"Original");
-        if(row==3)strcpy(value,Psyz_VideoGetGeometryCorrection()?"On":"Off");
-        if(row==4)strcpy(value,(s_overlayGpuWindow && SDL_GetWindowFlags(s_overlayGpuWindow)&SDL_WINDOW_FULLSCREEN)?"On":"Off");
-        if(row==5)strcpy(value,Psyz_VideoGetAntialiasing()?"On":"Off");
-        if(row==6)strcpy(value,Psyz_VideoGetModelFiltering()?"On":"Off");
-        if(row==7)strcpy(value,Psyz_VideoGetDynamicLighting()?"On":"Off");
-        if(row==8)strcpy(value,!hdEnabled?"Off":!*hdPackPath?"No pack selected":Psyz_VideoGetInternalResolution()<2?"Requires 2x detail":"On");
-        if(row==9) {
+    if(s_overlayState.page==0 || s_overlayState.page==4) {
+        if(s_overlayState.page==4)row+=8;
+        const char* labels[]={"Picture detail","Aspect ratio","Dithering","Geometry correction","Fullscreen","Antialiasing","Model filtering","Smooth lighting","HD backgrounds","Background pack","Download / update HD pack","Verify installed files"};
+        snprintf(label,128,"%s",labels[row]);
+        switch(row) {
+        case 0: snprintf(value,256,"%ux",Psyz_VideoGetInternalResolution()); break;
+        case 1: snprintf(value,256,"%s",peBackgroundGetWidescreen()?"Widescreen (16:9)":Psyz_VideoGetAspectMode()?"Square pixels":"Classic 4:3"); break;
+        case 2: snprintf(value,256,"%s",Psyz_VideoGetDitheringMode()?"Off":"Original"); break;
+        case 3: snprintf(value,256,"%s",Psyz_VideoGetGeometryCorrection()?"On":"Off"); break;
+        case 4: snprintf(value,256,"%s",(s_overlayGpuWindow && SDL_GetWindowFlags(s_overlayGpuWindow)&SDL_WINDOW_FULLSCREEN)?"On":"Off"); break;
+        case 5: snprintf(value,256,"%s",Psyz_VideoGetAntialiasing()?"On":"Off"); break;
+        case 6: snprintf(value,256,"%s",Psyz_VideoGetModelFiltering()?"On":"Off"); break;
+        case 7: snprintf(value,256,"%s",Psyz_VideoGetDynamicLighting()?"On":"Off"); break;
+        case 8: snprintf(value,256,"%s",!hdEnabled?"Off":!*hdPackPath?"No pack selected":Psyz_VideoGetInternalResolution()<2?"Requires 2x detail":"On"); break;
+#ifdef PE2_HD_BACKGROUNDS_ENABLED
+        case 11: snprintf(value,256,"Verify"); break;
+        case 10: snprintf(value,256,"%s",host_hd.thread?"Cancel":"Check latest"); break;
+#endif
+        case 9: {
             const char* name=hdPackPath;
             for(const char* p=hdPackPath;*p;p++)if((*p=='/' || *p=='\\') && p[1])name=p+1;
             snprintf(value,256,"%.40s",*name?name:"Choose folder...");
+            break;
+        }
+        default: break;
         }
     } else if(s_overlayState.page==2) {
-        strcpy(label,"Master volume");snprintf(value,256,"%u%%",Psyz_AudioGetOutputVolume());
+        snprintf(label,128,"Master volume");snprintf(value,256,"%u%%",Psyz_AudioGetOutputVolume());
     } else if(s_overlayState.page==1) {
-        strcpy(label,buttons[row]);
+        snprintf(label,128,"%s",buttons[row]);
         snprintf(value,256,"%s",s_overlayState.capture && row==s_overlayState.row?"Press a key...":
             SDL_GetScancodeName(Psyz_GetKeyboardBinding_SDL3(row)));
     } else {
@@ -431,7 +513,7 @@ static void paintPanel(OverlaySurface* surface,OverlayLayout* layout) {
     FillRoundRect(surface,0,0,680*s,(surface->h-1),16*s,kPanel);
     DrawText(surface,32*s,42*s,24*s,"PARASITE EVE II",kText,ALIGN_LEFT);
     DrawText(surface,648*s,42*s,14*s,"0.3.9 alpha",kMuted,ALIGN_RIGHT);
-    for(int i=0;i<4;i++)DrawText(surface,(32+i*161)*s,87*s,17*s,pages[i],
+    for(int i=0;i<pageCount();i++)DrawText(surface,(32+i*644/pageCount())*s,87*s,17*s,pages[i],
         s_overlayState.page==i?kAccent:kMuted,ALIGN_LEFT);
     ensureRowVisible();
     int first=s_overlayState.scroll;
@@ -481,7 +563,8 @@ static int refreshPanel(SDL_Window* window) {
 
 static void changeRow(int direction,int activate) {
     int r=s_overlayState.row;
-    if(s_overlayState.page==0) {
+    if(s_overlayState.page==0 || s_overlayState.page==4) {
+        if(s_overlayState.page==4)r+=8;
         if(r==0) { int n=(int)Psyz_VideoGetInternalResolution()+direction;
             if(n>=(peBackgroundGetWidescreen()?2:1)&&n<=8)Psyz_VideoSetInternalResolution(n); }
         if(r==1) {
@@ -502,6 +585,9 @@ static void changeRow(int direction,int activate) {
             hdEnabled=!hdEnabled;peBackgroundConfigurePack(hdPackPath,hdEnabled && HD_FEATURES);
             if(hdEnabled && !*hdPackPath)snprintf(statusText,sizeof statusText,"Select a background pack folder below.");
         }
+#ifdef PE2_HD_BACKGROUNDS_ENABLED
+        if((r==10 || r==11) && activate)startHdDownload(r==11);
+#endif
         if(r==9 && activate)chooseBackgroundPack(s_overlayGpuWindow);
     } else if(s_overlayState.page==2) {
         int n=(int)Psyz_AudioGetOutputVolume()+direction*5;
@@ -523,7 +609,7 @@ static void processEvent(const SDL_Event* e) {
         float x=(e->button.x*s_overlayWindowW/w-s_overlayLayout.x)/s_overlayLayout.scale;
         float y=(e->button.y*s_overlayWindowH/h-s_overlayLayout.y)/s_overlayLayout.scale;
         if(y>=60 && y<=100 && x>=20 && x<664) {
-            setPage((int)((x-20)/161));
+            setPage((int)((x-20)*pageCount()/644));
         } else if(y>=101 && x>=20 && x<=660) {
             int first=s_overlayState.scroll;
             int row=first+(int)((y-101)/46);
@@ -556,12 +642,12 @@ static void processEvent(const SDL_Event* e) {
         case SDL_GAMEPAD_BUTTON_EAST:case SDL_GAMEPAD_BUTTON_START:key=SDL_SCANCODE_ESCAPE;break;
         case SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER:key=SDL_SCANCODE_TAB;break;
         case SDL_GAMEPAD_BUTTON_LEFT_SHOULDER:
-            setPage((s_overlayState.page+3)%4);break;
+            setPage((s_overlayState.page+pageCount()-1)%pageCount());break;
         default:break;
         }
     }
     if(key==SDL_SCANCODE_ESCAPE)s_overlayState.open=0;
-    if(key==SDL_SCANCODE_TAB)setPage((s_overlayState.page+1)%4);
+    if(key==SDL_SCANCODE_TAB)setPage((s_overlayState.page+1)%pageCount());
     if(key==SDL_SCANCODE_UP)s_overlayState.row=(s_overlayState.row+rowCount()-1)%rowCount();
     if(key==SDL_SCANCODE_DOWN)s_overlayState.row=(s_overlayState.row+1)%rowCount();
     ensureRowVisible();
@@ -582,7 +668,7 @@ static void settings(void) {
 #endif
     Psyz_PauseHostClock_SDL3(true);Psyz_AudioPause();
     s_overlayState.open=1;s_overlayState.quit=0;
-    if(getenv("PE2_MENU_PAGE")) setPage(atoi(getenv("PE2_MENU_PAGE"))&3);   /* development: open on this page */
+    if(getenv("PE2_MENU_PAGE")) setPage(SDL_clamp(atoi(getenv("PE2_MENU_PAGE")),0,pageCount()-1));   /* development: open on this page */
     SDL_Window* fallback=NULL;SDL_Renderer* renderer=NULL;SDL_Texture* texture=NULL;
     if(!s_overlayGpuDevice) {
         fallback=SDL_CreateWindow("Parasite Eve II - Settings",900,720,SDL_WINDOW_HIGH_PIXEL_DENSITY|SDL_WINDOW_RESIZABLE);
@@ -590,6 +676,9 @@ static void settings(void) {
         if(!renderer) { s_overlayState.open=0; goto done; }
     }
     while(s_overlayState.open) {
+#ifdef PE2_HD_BACKGROUNDS_ENABLED
+        checkHdDownload();
+#endif
         SDL_Window* window=fallback?fallback:s_overlayGpuWindow;
         uiWindow=window;
         if(!window || !refreshPanel(window)) { s_overlayState.open=0; break; }
@@ -638,6 +727,16 @@ int peHostStartup(int argc,char** argv,const char** disc) {
      * resolution. Preserve the loaded choice instead of the temporary 1x
      * framebuffer; menu saves still use the live renderer's applied value. */
     unsigned startupScale=loadOptions();
+#ifdef PE2_HD_BACKGROUNDS_ENABLED
+    initHdDownload();
+    if(argc==2 && (!strcmp(argv[1],"--download-hd") || !strcmp(argv[1],"--verify-hd"))) {
+        startHdDownload(!strcmp(argv[1],"--verify-hd"));
+        while(host_hd.thread){checkHdDownload();SDL_Delay(20);}
+        fprintf(stderr,"%s\n",statusText);
+        if(host_hd.success)saveOptions(startupScale);
+        return host_hd.success?0:-1;
+    }
+#endif
     openLog(argc,argv);
     startCrashReporter();
     int menuOnly=0,validateOnly=0,widescreenSeen=0,hdSeen=0;

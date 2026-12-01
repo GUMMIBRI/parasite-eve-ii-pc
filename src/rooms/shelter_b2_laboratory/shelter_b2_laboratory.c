@@ -532,7 +532,12 @@ static SpriteSource _gShelterB2LaboratoryView5SpriteSources[23] = {
 /// and intended storage boundary are unproven.
 static SpriteBatch _gShelterB2LaboratoryView5SpriteBatches[3] = {
     { 0, 0, 0, 0, { 0, 0 } },
+#ifdef __psyz
+    // Host layout puts another camera's sprites beyond this array.
+    { 0, sizeof(_gShelterB2LaboratoryView5SpriteSources) / sizeof(SpriteSource), 0, 0, { 0, 0 } },
+#else
     { 0, 24, 0, 0, { 0, 0 } },
+#endif
     { SPRITE_BATCH_END, 0, 0, 0, { 0, 0 } },
 };
 

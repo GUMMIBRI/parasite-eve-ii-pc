@@ -5,7 +5,7 @@
 #include <psyz/gpu.h>
 #include "port/foreground_stage.h"
 
-typedef struct {const void* packet;unsigned source_id;} Registration;
+typedef struct {const void* packet;unsigned source_id;int standalone;} Registration;
 typedef struct {
     uintptr_t first,end;unsigned count,epoch;int valid,sorted;
     Registration entries[PE_FOREGROUND_MAX_SOURCES];
@@ -39,6 +39,12 @@ void peForegroundRegister(const void* depth_base,const void* packet,unsigned sou
     if(!packet || source_id>4095 || r->count==PE_FOREGROUND_MAX_SOURCES) {r->valid=0;return;}
     r->entries[r->count++]=(Registration){packet,source_id};r->sorted=0;
 }
+void peForegroundRegisterStrip(const void* depth_base,const void* packet,unsigned source_id)
+{
+    peForegroundRegister(depth_base,packet,source_id);
+    Registry* r=registryAt(depth_base);
+    if(r && r->valid && r->count)r->entries[r->count-1].standalone=1;
+}
 static int orderRegistration(const void* a,const void* b)
 {
     uintptr_t x=(uintptr_t)((const Registration*)a)->packet,y=(uintptr_t)((const Registration*)b)->packet;
@@ -60,8 +66,9 @@ typedef struct {
     Registry* registry;Replacement* replacements;
     PeForegroundStage stage;const uint16_t* vram;unsigned cells;
 } Plan;
+enum { MAX_STAGE_PAGES = 4 };
 static unsigned char stageKnown[1024*512];
-static union {uint64_t alignment;uint16_t words[64*256];} stagePixels,stageBackup;
+static union {uint64_t alignment;uint16_t words[64*256];} stagePixels[MAX_STAGE_PAGES],stageBackup[MAX_STAGE_PAGES];
 static union {uint64_t alignment;uint16_t words[1024*512];} stageSnapshot;
 static Replacement* storage;
 static unsigned storage_count;
@@ -72,17 +79,20 @@ static void observeReplacement(const void* packet,unsigned offset,const uint32_t
     unsigned code=words[0]>>24;
     if(code==0xe1) {if(p->sprites || ++p->modes>1)p->bad=1;return;}
     if(!code && (words[0]==0 || words[0]==PSYZ_MERGED_PRIM_NOP))return;
-    if((code&~3u)==0x64 && count==4 && p->modes==1 && !p->sprites++) {
+    if((code&~3u)==0x64 && count==4 && p->modes==(plan->registry->entries[index].standalone?0:1) && !p->sprites++) {
         memset(&p->source,0,sizeof p->source);setSprt(&p->source);
         memcpy(&p->source.r0,words,16);p->state=*before;
         const PeForegroundSource* e=p->entry;
         if(plan->vram && !e->inset && !before->texture_window &&
-           (p->source.w%16 || p->source.h%16) && p->source.w==e->width && p->source.h==e->height &&
-           p->source.u0==e->u && p->source.v0==e->v && p->source.clut==e->clut && !((before->draw_mode^e->tpage)&0x19f)) {
+           (p->source.w%16 || p->source.h%16) && (unsigned)p->source.w==e->width && (unsigned)p->source.h==e->height &&
+           (unsigned)p->source.u0==e->u && (unsigned)p->source.v0==e->v && (unsigned)p->source.clut==e->clut && !((before->draw_mode^e->tpage)&0x19f)) {
             PeForegroundSource source=*e;source.tpage=before->draw_mode&511;
-            if(peForegroundStageCopy(&source,plan->vram,plan->stage.known,plan->cells,stagePixels.words)) {
-                p->staged=1;p->stage_cell=plan->cells;
-                plan->cells+=((e->width+15)/16)*((e->height+15)/16);
+            unsigned cells=((e->width+15)/16)*((e->height+15)/16);
+            unsigned first=plan->cells;
+            if(first%64+cells>64)first=(first+63)/64*64;
+            if(first/64<MAX_STAGE_PAGES && peForegroundStageCopy(&source,plan->vram,plan->stage.known,first%64,stagePixels[first/64].words)) {
+                p->staged=1;p->stage_cell=first;
+                plan->cells=first+cells;
             }
         }
         return;
@@ -130,16 +140,23 @@ unsigned peForegroundSubmitOt(const void* head,const PeGpuState* initial,const P
     }
     peForegroundStageBegin(&plan.stage,plan.vram?stageKnown:NULL);
     if(!peGpuWalkOt(&state,head,observe,&plan)) {DrawOTag((OT_TYPE*)head);return 0;}
-    int stageX=0,stageY=0;
-    int stageAvailable=plan.cells && peForegroundStageChoose(&plan.stage,known,&stageX,&stageY);
+    int stageX[MAX_STAGE_PAGES]={0},stageY[MAX_STAGE_PAGES]={0};
+    unsigned stagePages=0;
+    while(stagePages<MAX_STAGE_PAGES && stagePages*64<plan.cells &&
+          peForegroundStageChoose(&plan.stage,known,&stageX[stagePages],&stageY[stagePages])) {
+        plan.stage.occupied |= UINT32_C(1)<<((stageY[stagePages]/256)*16+stageX[stagePages]/64);
+        stagePages++;
+    }
+    PeForegroundTile sideTiles[104];
+    const PeForegroundSource* extension = peBridgeSideExtension(pack);
     unsigned ready=0,stageUsed=0;
     for(unsigned i=0;i<r->count;i++) {
         Replacement* p=&storage[i];const PeForegroundSource* e=p->entry;
-        if(!e || p->bad || p->modes!=1 || p->sprites!=1 || p->state.texture_window || p->source.w!=e->width || p->source.h!=e->height ||
-           p->source.u0!=e->u || p->source.v0!=e->v || p->source.clut!=e->clut || ((p->state.draw_mode^e->tpage)&0x19f))continue;
+        if(!e || p->bad || p->modes!=(r->entries[i].standalone?0:1) || p->sprites!=1 || p->state.texture_window || (unsigned)p->source.w!=e->width || (unsigned)p->source.h!=e->height ||
+           (unsigned)p->source.u0!=e->u || (unsigned)p->source.v0!=e->v || (unsigned)p->source.clut!=e->clut || ((p->state.draw_mode^e->tpage)&0x19f))continue;
         if(e->inset && (p->source.code&2))continue;
         int partial=p->source.w%16 || p->source.h%16;
-        if(partial && !e->inset && !(p->staged && stageAvailable))continue;
+        if(partial && !e->inset && !(p->staged && p->stage_cell/64<stagePages))continue;
         RECT clip={p->state.clip_left,p->state.clip_top,p->state.clip_right-p->state.clip_left+1,p->state.clip_bottom-p->state.clip_top+1};
         if(Psyz_VideoGetWidescreen()) {
             /* Never emit the legacy partial-cell scissor: it changes native
@@ -150,31 +167,83 @@ unsigned peForegroundSubmitOt(const void* head,const PeGpuState* initial,const P
             int x=p->source.x0+p->state.offset_x;
             int oldWide=clip.x>=display.disp.x && clip.x+clip.w<=display.disp.x+320 && clip.y>=0 && clip.y+clip.h<=2*(int)render_height;
             if(oldWide && ((p->source.w%16 && (x+p->source.w)%4) ||
-               (clip.w==320 && (x<clip.x || x+p->source.w>clip.x+clip.w))))continue;
+               (!r->entries[i].standalone && !(pack->location[0]==4 && pack->location[1]==47 && pack->location[2]==20 && e->source_id>=4000 && e->source_id<=4002) && clip.w==320 && (x<clip.x || x+p->source.w>clip.x+clip.w))))continue;
         }
         SPRT source=p->source;uint32_t mode=p->state.draw_mode;unsigned layout=e->inset;
-        if(p->staged) {mode=(mode&~0x1ffu)|getTPage(2,(mode>>5)&3,stageX,stageY);source.clut=0;layout=2;}
+        if(p->staged) {mode=(mode&~0x1ffu)|getTPage(2,(mode>>5)&3,stageX[p->stage_cell/64],stageY[p->stage_cell/64]);source.clut=0;layout=2;}
         if(peForegroundBuildLayout(&p->packets,&source,mode,&clip,p->state.offset_x,p->state.offset_y,pack->atlas_key,e->first_cell,layout)) {
             if(p->staged) {
                 unsigned cells=((e->width+15)/16)*((e->height+15)/16);
                 for(unsigned cell=0;cell<cells;cell++) {
                     p->packets.tiles[cell].sprite.u0=((p->stage_cell+cell)%4)*16;
-                    p->packets.tiles[cell].sprite.v0=((p->stage_cell+cell)/4)*16;
+                    p->packets.tiles[cell].sprite.v0=(((p->stage_cell+cell)%64)/4)*16;
                 }
                 setlen(&p->packets.restore_mode,1);p->packets.restore_mode.code[0]=p->state.draw_mode;stageUsed=1;
+            }
+            int deck = pack->background_key == UINT64_C(0x7f09934f6f240f92);
+            int island = pack->background_key == UINT64_C(0x152c38c815e721cd);
+            int landing = pack->background_key == UINT64_C(0x064d6265a622547f);
+            int lionPlinth = pack->background_key == UINT64_C(0x963487c0188714a3);
+            int landingFloor = landing && e->source_id == 46;
+            unsigned anchor = landing ? (landingFloor ? 46u : 7u) : island ? 120u : deck ? 31u : lionPlinth ? 37u : 14u;
+            int bridge = pack->background_key == UINT64_C(0x1c6929d514001ea6);
+            int rightRail = bridge && e->source_id == 89;
+            if (bridge) anchor = rightRail ? 89u : 48u;
+            int pavilion2 = pack->background_key == UINT64_C(0x7b8a7db3b9adb980);
+            int pavilion4 = pack->background_key == UINT64_C(0x627f5a434f854acc);
+            int pavilionRight = (pavilion2 && e->source_id == 118) || (pavilion4 && e->source_id == 101);
+            if (pavilion2 || pavilion4) anchor = pavilionRight ? e->source_id : pavilion2 ? 112u : 95u;
+            int pavilionGangway = pack->background_key == UINT64_C(0xb4abcf5a0da9d3e3);
+            int pavilionPost = pavilionGangway && extension && pack->sources[pack->count-1].height == 160 &&
+                               e->source_id == (extension->width == 64 ? 66u : 48u);
+            if (pavilionGangway) anchor = pavilionPost ? e->source_id : 45u;
+            int pavilionIsland = pack->background_key == UINT64_C(0xa43450f64d772510);
+            int islandBridge = pavilionIsland && e->source_id == 26;
+            if (pavilionIsland) anchor = islandBridge ? 26u : 7u;
+            if (extension && e->source_id == anchor && Psyz_VideoGetWidescreen()) {
+                const PeForegroundSource* material = extension + (islandBridge || landingFloor || rightRail || pavilionRight || (pavilionPost && extension->width == 64));
+                PeForegroundTile* tiles = sideTiles + (islandBridge ? 44 : (rightRail || (pavilionPost && extension->width == 64)) ? 16 : pavilionRight ? extension->height / 4 : landingFloor ? 12 : 0);
+                /* Keep the continuation at its anchor sprite's own ordering-table
+                 * depth. The material-only selector skips native VRAM. */
+                unsigned last = ((e->width+15)/16)*((e->height+15)/16)-1;
+                catPrim(&p->packets.tiles[last].sprite,&tiles[0].selection);
+                unsigned columns=material->width/16, count=columns*(material->height/16);
+                for (unsigned cell=0; cell<count; ++cell) {
+                    PeForegroundTile* tile=&tiles[cell];
+                    tile->selection=p->packets.tiles[0].selection;
+                    tile->selection.words[0]=0xf8800000u|(material->first_cell+cell);
+                    tile->sprite=p->packets.tiles[0].sprite;
+                    setXY0(&tile->sprite,source.x0+((landing || island || pavilionGangway || (bridge && !rightRail)) ? -(int)material->width : source.w)+(int)(cell%columns)*16,
+                           source.y0+(pavilionPost ? (e->source_id == 66 ? -56 : -96) : pavilionGangway ? -24 : bridge ? (rightRail ? -8 : 8) : landing ? (landingFloor ? -8 : -16) : island ? -8 : deck ? -40 : lionPlinth ? 12 : 16)+(int)(cell/columns)*16);
+                    if (pavilionIsland) {
+                        setXY0(&tile->sprite, source.x0 + (islandBridge ? 64 : -64) + (int)(cell%columns)*16,
+                               source.y0 + (islandBridge ? -56 : -120) + (int)(cell/columns)*16);
+                    }
+                    if (pavilion2 || pavilion4) {
+                        int dx = (pavilionRight ? 216 : -168) - pavilion2;
+                        int dy = (pavilionRight ? -40 : -24) - pavilion2 - ((int)material->height - 48);
+                        setXY0(&tile->sprite, source.x0 + dx + (int)(cell%columns)*16,
+                               source.y0 + dy + (int)(cell/columns)*16);
+                    }
+                    catPrim(&tile->selection,&tile->sprite);
+                    if (cell+1<count) catPrim(&tile->sprite,&tiles[cell+1].selection);
+                    else catPrim(&tile->sprite,&p->packets.restore_mode);
+                }
             }
             p->ready=1;ready++;
         }
     }
     if(!ready) {DrawOTag((OT_TYPE*)head);return 0;}
-    RECT stageRect={stageX,stageY,64,256};
+    RECT stageRect[MAX_STAGE_PAGES];
     if(stageUsed) {
-        /* Caller guarantees a drained main-field boundary. Never transfer
-         * between original primitives: that would change framebuffer feedback. */
         DrawSync(0);
-        for(unsigned row=0;row<256;row++)
-            memcpy(stageBackup.words+row*64,plan.vram+(stageY+row)*1024+stageX,64*2);
-        LoadImage(&stageRect,(u_long*)stagePixels.words);DrawSync(0);
+        for(unsigned page=0;page<stagePages;page++) {
+            stageRect[page]=(RECT){stageX[page],stageY[page],64,256};
+            for(unsigned row=0;row<256;row++)
+                memcpy(stageBackup[page].words+row*64,plan.vram+(stageY[page]+row)*1024+stageX[page],64*2);
+            LoadImage(&stageRect[page],(u_long*)stagePixels[page].words);
+        }
+        DrawSync(0);
     }
     struct {OT_TYPE* node;u_long address;} changed[PE_FOREGROUND_MAX_SOURCES];unsigned changes=0;
     OT_TYPE *node=(OT_TYPE*)head,*previous=NULL;const void* output=head;
@@ -193,6 +262,6 @@ unsigned peForegroundSubmitOt(const void* head,const PeGpuState* initial,const P
      * immediate. Never restore links before this snapshot completes. */
     DrawOTag((OT_TYPE*)output);
     while(changes) {changes--;setaddr(changed[changes].node,changed[changes].address);}
-    if(stageUsed) {DrawSync(0);LoadImage(&stageRect,(u_long*)stageBackup.words);DrawSync(0);}
+    if(stageUsed) {DrawSync(0);for(unsigned page=0;page<stagePages;page++)LoadImage(&stageRect[page],(u_long*)stageBackup[page].words);DrawSync(0);}
     return ready;
 }

@@ -219,4 +219,8 @@ void streamInitMoviePlayback(u32 slotIndex);
 /// disc recovery have no timeout here.
 extern s32 streamPollMoviePlayback(u16 sectorIsAbsolute, s32 sectorOffset);
 
+#ifdef __psyz
+int streamGetPartialMovieRect(int rect[4]);
+#endif
+
 #endif // MAIN_STREAM_H

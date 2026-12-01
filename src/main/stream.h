@@ -76,4 +76,8 @@ void streamPresentMovieFrame(void);
 /// sub-ID or `viewStream` filter. The argument is retained by the resident ABI.
 s16 streamHasLoadedViewMovie(void* unusedLocation);
 
+#ifdef __psyz
+int streamMovieRequiresNativeBackground(void);
+#endif
+
 #endif // MAIN_PRIVATE_STREAM_H

@@ -15,12 +15,14 @@ PlayStation runtime library (Psy-Q) on top of SDL3. It follows the architecture 
 opening movie, the title screen and New Game. Recorded New Game input reaches the Acropolis helicopter landing pad,
 including No. 9 combat and transformer damage. Native gameplay and save/reload have since been exercised through Dryfield and into the Shelter Laboratory on macOS; later story progression remains unverified.
 
+The [macOS HD preview](https://github.com/khasinski/parasite-eve-ii-pc/releases/tag/hd-preview-1401.3) adds optional widescreen backgrounds. Open **Esc → Mods → Download / update HD pack**, then select **2×** or higher in Graphics. To install manually, extract the ZIP from the [background pack page](https://pe.polanka.ovh/pe2/) and choose the extracted folder under **Mods → Background pack**. The artwork is a work in progress.
+
 Known limits:
 
 - All five stages are linked and load (Akropolis, Dryfield, Dryfield by night, the mine, the Shelter / Neo Ark; the last two need disc 2), with native progression exercised into the Shelter Laboratory on macOS. Attract demos are disabled.
 - Audio, movies and saves are incomplete.
 - Played on macOS (arm64) only. The Linux ARM64 build was started with both discs on Ubuntu 24.04 and renders; Linux x86-64 and Windows are built in CI but not run on a real PC yet.
-- The host menu has Graphics (detail, aspect, dithering, geometry correction, fullscreen, antialiasing, model filtering, smooth lighting), Controls, Audio and Discs pages; widescreen selection is available; HD background packs remain experimental (see [HD backgrounds](docs/HD_BACKGROUNDS.md)). Frame interpolation and mods are not there yet.
+- The host menu has Graphics (detail, aspect, dithering, geometry correction, fullscreen, antialiasing, model filtering, smooth lighting), Controls, Audio and Discs pages; widescreen selection is available; HD background packs remain experimental (see [HD backgrounds](docs/HD_BACKGROUNDS.md)). Frame interpolation is still in development.
 
 ## What you need
 

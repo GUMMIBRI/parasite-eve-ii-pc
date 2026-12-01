@@ -298,6 +298,9 @@ static void WATER_WAVE_STRIPS_DRAW_FUNCTION(Task* task)
                 GPU_PRIMITIVE_XY_WORD(quad, 2) = screenXY2;
                 GPU_PRIMITIVE_XY_WORD(quad, 3) = screenXY3;
                 WATER_WAVE_STRIPS_SET_FIRST_STRIP_COLOURS(quad);
+#ifdef WATER_WAVE_STRIPS_CLIP_FIRST
+                WATER_WAVE_STRIPS_CLIP_FIRST(quad);
+#endif
                 WATER_WAVE_STRIPS_QUEUE_QUAD();
             }
         }
@@ -346,3 +349,5 @@ static void WATER_WAVE_STRIPS_DRAW_FUNCTION(Task* task)
 #undef WATER_WAVE_STRIPS_RESET_ACTOR_LOAD_CURSOR
 #undef WATER_WAVE_STRIPS_AMPLITUDE_SHIFT
 #undef WATER_WAVE_STRIPS_PACKET_CURSOR
+
+#undef WATER_WAVE_STRIPS_CLIP_FIRST

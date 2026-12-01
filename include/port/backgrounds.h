@@ -4,6 +4,9 @@
 
 typedef struct { uint64_t key; int location[6]; } PeBackgroundFrameInfo;
 /* Metadata for a diagnostic capture of one physical display buffer. */
+int peBackgroundQueueSurfaceWater(void* slot,int buffer,int row,int sourceRow,int left,int right);
+void peBackgroundQueueTunnelWater(void* slot,int buffer,int row,int sourceRow);
+int peBackgroundQueueReflection(void* slot,int buffer,const void* primitive);
 void peBackgroundBeginFrame(int buffer_y);
 /* Queue native presentation for an OT containing captured-frame feedback.
  * Producer uses logical buffer 0/1; presentation consumes once at y=0/272. */
@@ -42,9 +45,14 @@ void peBackgroundSetWidescreen(int enabled);
 int peBackgroundGetWidescreen(void);
 /* Call before drawing a frame. A missing/narrow span keeps original rendering.
  * Only an artwork presenter may supply a span beyond the original 0..320. */
+void peBackgroundCopyDoorCoverage(int src,int dst);
+int peBackgroundKeepDoorCoverage(int noImage);
+int peBackgroundGetCoverage(int buffer_y,int* left,int* right);
 int peBackgroundSetCoverage(int buffer_y, int left, int right);
 /* Debug-export context: logical location; zero when no field session exists. */
 void peBackgroundSetLocation(int stage,int area,int view,int room_state,int warp,int variant);
 /* After the native image upload and before foreground/models. */
 void peBackgroundDraw(const void* source,int columns,int buffer_y,int offset_y);
+void peBackgroundQueueMovieTiles(void* slot,int buffer,int x,int y,int w,int h);
+void peBackgroundPresentMovie(int bufferY,int x,int y,int w,int h);
 #endif

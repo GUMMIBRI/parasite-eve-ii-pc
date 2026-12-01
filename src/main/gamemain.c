@@ -227,8 +227,10 @@ void displayPresentTaskFrame(s32 bufferIndex)
     if (flipMode != DISPLAY_FLIP_HOLD) {
 #ifdef __psyz
         peBackgroundBeginFrame(gDisplayState.drawEnv[bufferIndex].clip.y);
-        if(flipMode!=DISPLAY_FLIP_FULL || gDisplayTaskImageSourceSnapshot==DISPLAY_IMAGE_NONE ||
-           gGameMainPersistentState.movieStreamActive || gDisplayState.vramYOffset)
+        int noImage=gDisplayTaskImageSourceSnapshot==DISPLAY_IMAGE_NONE;
+        int held=peBackgroundKeepDoorCoverage(noImage);
+        if((noImage && !held) ||
+           streamMovieRequiresNativeBackground() || gDisplayState.vramYOffset)
             peBackgroundSetCoverage(gDisplayState.drawEnv[bufferIndex].clip.y,0,320);
 #endif
         PutDrawEnv(&gDisplayState.drawEnv[bufferIndex]);
@@ -297,8 +299,10 @@ static inline void _displayPresentFrame(s32 bufferIndex)
 {
 #ifdef __psyz
     peBackgroundBeginFrame(gDisplayState.drawEnv[bufferIndex].clip.y);
-    if(gDisplayState.control.flags.imageSource==DISPLAY_IMAGE_NONE ||
-       gGameMainPersistentState.movieStreamActive || gDisplayState.vramYOffset)
+    int noImage=gDisplayState.control.flags.imageSource==DISPLAY_IMAGE_NONE;
+    int held=peBackgroundKeepDoorCoverage(noImage);
+    if((noImage && !held) ||
+       streamMovieRequiresNativeBackground() || gDisplayState.vramYOffset)
         peBackgroundSetCoverage(gDisplayState.drawEnv[bufferIndex].clip.y,0,320);
 #endif
     PutDrawEnv(&gDisplayState.drawEnv[bufferIndex]);
@@ -789,7 +793,7 @@ void displayUploadBackgroundImage(s32 bufferIndex)
             rect.h = FILE_SYSTEM_IMAGE_HEIGHT - gDisplayState.vramYOffset;
             LoadImage(&rect, gFsImageWorkspacePtr->strips[0]);
 #ifdef __psyz
-            if(!gGameMainPersistentState.movieStreamActive)
+            if(!streamMovieRequiresNativeBackground())
                 peBackgroundDraw(gFsImageWorkspacePtr,0,bufferIndex*DISPLAY_BUFFER_STRIDE_ROWS,gDisplayState.vramYOffset);
 #endif
             return;
@@ -831,7 +835,7 @@ void displayUploadBackgroundImage(s32 bufferIndex)
         } while ((u32)(stripIndex & DISPLAY_BACKGROUND_STRIP_INDEX_MASK) < (u32)ARRAY_SIZE(gFsImageWorkspacePtr->strips));
     }
 #ifdef __psyz
-    if(gCdCmdQueue.imageLayout==FILE_SYSTEM_IMAGE_STRIPS && !gGameMainPersistentState.movieStreamActive)
+    if(gCdCmdQueue.imageLayout==FILE_SYSTEM_IMAGE_STRIPS && !streamMovieRequiresNativeBackground())
         peBackgroundDraw(gFsImageWorkspacePtr,1,bufferIndex*DISPLAY_BUFFER_STRIDE_ROWS,gDisplayState.vramYOffset);
 #endif
 }

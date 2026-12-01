@@ -44,6 +44,7 @@
 #include "main/mem.h"
 #ifdef __psyz
 #include "port/location_check.h"
+#include "port/backgrounds.h"
 #include <stdio.h>
 #endif
 #include "main/pad.h"
@@ -386,6 +387,10 @@ void gameFlowRebuildSessionTask(Task* task)
             &gDisplayState.dispEnv[displayState->drawBuffer ^ 1].disp,
             displayState->dispEnv[displayState->drawBuffer].disp.x,
             displayState->dispEnv[displayState->drawBuffer].disp.y);
+#ifdef __psyz
+        peBackgroundCopyDoorCoverage(displayState->dispEnv[displayState->drawBuffer ^ 1].disp.y,
+                                    displayState->dispEnv[displayState->drawBuffer].disp.y);
+#endif
         displayState->control.flags.imageSource = DISPLAY_IMAGE_NONE;
         displayConfigureFramebuffers(DISPLAY_SETUP_DEFAULT | DISPLAY_SETUP_NO_CLEAR | DISPLAY_SETUP_KEEP_VIEW);
     }
@@ -409,10 +414,10 @@ void gameFlowRebuildSessionTask(Task* task)
 static inline void _loadingDrawFadeOverlay(TILE* fadeTile, DR_TPAGE* blendCommand, const DisplayState* displayState, s32 darkness)
 {
     enum {
-        LOADING_FADE_TILE_WORDS           = sizeof(TILE) / sizeof(u32) - 1,
+        LOADING_FADE_TILE_WORDS           = 3,
         LOADING_FADE_TILE_SEMITRANSPARENT = 0x62,
         LOADING_FADE_FOREGROUND_TAG       = -16,
-        LOADING_FADE_TPAGE_WORDS          = sizeof(DR_TPAGE) / sizeof(u32) - 1,
+        LOADING_FADE_TPAGE_WORDS          = 1,
         LOADING_FADE_TPAGE_OPCODE         = 0xE1000000,
         LOADING_FADE_DRAW_TO_DISPLAY      = 0x200,
     };

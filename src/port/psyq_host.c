@@ -157,7 +157,11 @@ void gteMIMefunc(SVECTOR* out, const SVECTOR* delta, int count, int weight)
  * Memory-card storage lives in memory_card.c. */
 
 #include <libgpu.h>
+/* libmcrd.h redefines the O_* open flags that <fcntl.h> above defines; nothing below uses them. */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmacro-redefined"
 #include <libmcrd.h>
+#pragma GCC diagnostic pop
 #include <libspu.h>
 #include <libetc.h>
 #include <psyz/gte.h>
@@ -392,11 +396,25 @@ static void pePadDumpFrame(int tick)
 {
     static int frameTick = -2;
     static char framePath[512];
+    static uint64_t targetKey;
+    static int matched;
     if (frameTick == -2) {
         const char* spec = getenv("PE2_DUMP_FRAME");
         frameTick = spec && sscanf(spec, "%d:%511s", &frameTick, framePath) == 2 ? frameTick : -1;
+        const char* key = getenv("PE2_DUMP_FRAME_KEY");
+        if (key && (strlen(key) != 16 || strspn(key, "0123456789abcdefABCDEF") != 16 ||
+                    !(targetKey = strtoull(key, NULL, 16)))) frameTick = -1;
     }
-    if (frameTick < 0 || tick != frameTick) return;
+    if (frameTick < 0) return;
+    if (targetKey) {
+        /* Select the Nth displayed frame of a transient background. */
+        DISPENV display;
+        PeBackgroundFrameInfo info;
+        GetDispEnv(&display);
+        if (!peBackgroundGetFrameInfo(display.disp.y, &info) || info.key != targetKey ||
+            ++matched != frameTick) return;
+    } else if (tick != frameTick) return;
+    frameTick = -1;
     int w=0,h=0;
     unsigned char* rgb=Psyz_VideoAllocRenderedFrame(&w,&h);
     FILE* file=rgb?fopen(framePath,"wb"):NULL;

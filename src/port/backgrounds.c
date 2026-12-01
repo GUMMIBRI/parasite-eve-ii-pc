@@ -1,4 +1,6 @@
 #include "port/backgrounds.h"
+#include "main/areas.h"
+#include "main/stream.h"
 #include "background_capture_target.h"
 #include "port/background_pack.h"
 #include "port/gpu_state.h"
@@ -36,6 +38,11 @@ static int packAvailable;
 static PeForegroundPack foregroundPack;
 static int foregroundAvailable,packLocation[4];
 static int materialPresented;
+static int loadMovieMaterial(int x,int y,int w,int h);
+static int movieAtlasReady;
+static int movieRect[4];
+static uint64_t movieAtlasKey;
+static unsigned wideBackgroundTiles;
 static int nativeFrameRequired;
 static char packRoot[4096];
 static int configured;
@@ -112,7 +119,8 @@ void peBackgroundSubmitOt(const void* head,int allow_staging)
         if(gpuAuditComplete && !peGpuWalkOt(&gpuAuditState,head,gpuAuditEnabled==1?observeGpuSprite:NULL,NULL))gpuAuditComplete=0;
         canReplace=gpuAuditComplete && foregroundReady;
     }
-    DISPENV savedDisplay;unsigned renderHeight=beginWideRender(materialPresented,&savedDisplay);
+    int left,right;
+    DISPENV savedDisplay;unsigned renderHeight=beginWideRender(peBackgroundGetCoverage(gpuAuditY,&left,&right),&savedDisplay);
     if(canReplace)foregroundDrawn+=peForegroundSubmitOt(head,&before,&foregroundPack,renderHeight,allow_staging);
     else DrawOTag((OT_TYPE*)head);
     endWideRender(renderHeight,&savedDisplay);
@@ -147,10 +155,152 @@ static int frameSlot(int y)
     frameInfo[slot].y=y;memset(&frameInfo[slot].info,0,sizeof frameInfo[slot].info);
     return slot;
 }
+typedef struct {
+    POLY_FT4 quad;
+    AtlasSelection selection;
+} ReflectionTile;
+
+enum { REFLECTION_TILE_CAPACITY = 8192 };
+static ReflectionTile reflectionTiles[2][REFLECTION_TILE_CAPACITY];
+static unsigned reflectionUsed[2];
+
+int peBackgroundQueueReflection(void* slot,int buffer,const void* primitive)
+{
+    const POLY_FT4* q=primitive;
+    if (!packAvailable || !materialPresented || Psyz_VideoGetInternalResolution()<=1 ||
+        (unsigned)buffer>1 || q->x0 < -160 || q->y0 < -120 || q->x1 > 160 || q->y2 > 120 ||
+        q->x1<=q->x0 || q->y2<=q->y0 || currentPack.left>0 || currentPack.right<320)
+        return 0;
+    int left=q->x0+160, right=q->x1+160, top=q->y0+120, bottom=q->y2+120;
+    unsigned needed=((right-1)/16-left/16+1)*((bottom-1)/16-top/16+1);
+    if (needed>REFLECTION_TILE_CAPACITY-reflectionUsed[buffer]) return 0;
+    for (int y=top;y<bottom;) {
+        int endY=SDL_min(bottom,(y/16+1)*16);
+        for (int x=left;x<right;) {
+            int endX=SDL_min(right,(x/16+1)*16);
+            ReflectionTile* tile=&reflectionTiles[buffer][reflectionUsed[buffer]++];
+            POLY_FT4* part=&tile->quad;
+            *part=*q;
+            setXY4(part,x-160,y-120,endX-160,y-120,x-160,endY-120,endX-160,endY-120);
+            int u=q->u0+x-left, v=q->v0+y-top;
+            setUV4(part,u,v,u+endX-x,v,u,v+endY-y,u+endX-x,v+endY-y);
+            unsigned cell=(y/16)*((currentPack.right-currentPack.left)/16)+(x-currentPack.left)/16;
+            setlen(&tile->selection,3);
+            tile->selection.words[0]=0xf8200000u|cell;
+            tile->selection.words[1]=(uint32_t)currentPack.key;
+            tile->selection.words[2]=(uint32_t)(currentPack.key>>32);
+            addPrim(slot,part);
+            addPrim(slot,&tile->selection);
+            x=endX;
+        }
+        y=endY;
+    }
+    return 1;
+}
+
+static int neoArkSurfaceWaterPlate(uint64_t key)
+{
+    return key==UINT64_C(0x7f09934f6f240f92) || key==UINT64_C(0xb8b60798c06d8be6) ||
+           key==UINT64_C(0x152c38c815e721cd) || key==UINT64_C(0x064d6265a622547f) ||
+           key==UINT64_C(0x48a3a1ab8f99d12b) ||
+           key==UINT64_C(0x7b8a7db3b9adb980) || key==UINT64_C(0x627f5a434f854acc) ||
+           key==UINT64_C(0xb4abcf5a0da9d3e3) || key==UINT64_C(0xa43450f64d772510);
+}
+
+/* Sample the same HD water plate across the native frame and its wings.
+ * Each row keeps the wave phase and depth of the original draw command. */
+int peBackgroundQueueSurfaceWater(void* slot,int buffer,int row,int sourceRow,int left,int right)
+{
+    if (!neoArkSurfaceWaterPlate(currentPack.key) ||
+        !wideBackgroundTiles || !materialPresented || !packEnabled || !Psyz_GpuGetSpriteAtlasesEnabled() ||
+        !peBackgroundGetWidescreen() || Psyz_VideoGetInternalResolution()<=1 || (unsigned)buffer>1 ||
+        (unsigned)row>=240 || (unsigned)sourceRow>=240 || left>=right) return 0;
+    int start=left==-160 ? currentPack.left : left+160;
+    int end=right==160 ? currentPack.right : right+160;
+    if (start<currentPack.left || end>currentPack.right) return 0;
+    unsigned columns=(currentPack.right-currentPack.left)/16;
+    if (columns>REFLECTION_TILE_CAPACITY-reflectionUsed[buffer]) return 0;
+    int sample=row+SDL_clamp((sourceRow-row-12)/10,-1,1);
+    sample=SDL_clamp(sample,0,239);
+    for (int x=start;x<end;) {
+        int column=(x-currentPack.left)/16, origin=currentPack.left+column*16;
+        int next=SDL_min(end,origin+16);
+        ReflectionTile* tile=&reflectionTiles[buffer][reflectionUsed[buffer]++];
+        POLY_FT4* q=&tile->quad;
+        setPolyFT4(q);setShadeTex(q,1);
+        setXY4(q,x-160,row-120,next-160,row-120,x-160,row-119,next-160,row-119);
+        setUV4(q,x-origin,sample,next-origin,sample,x-origin,sample+1,next-origin,sample+1);
+        q->tpage=getTPage(2,0,512,0);
+        setlen(&tile->selection,3);
+        tile->selection.words[0]=0xf8a00000u|((sample/16)*columns+column);
+        tile->selection.words[1]=(uint32_t)currentPack.key;
+        tile->selection.words[2]=(uint32_t)(currentPack.key>>32);
+        addPrim(slot,q);addPrim(slot,&tile->selection);
+        x=next;
+    }
+    return 1;
+}
+
+/* Continue the tunnel glass refraction into the authored side panels. */
+void peBackgroundQueueTunnelWater(void* slot,int buffer,int row,int sourceRow)
+{
+    const int stairsRight=currentPack.key==UINT64_C(0x34f5ad2fdb759e88);
+    const int stairsLeft=currentPack.key==UINT64_C(0xd672f32774d90b36);
+    const int frontalView=currentPack.key==UINT64_C(0x5df4c98391d50c18);
+    const int sideView=currentPack.key==UINT64_C(0x9d86451905097616);
+    if (!wideBackgroundTiles || !materialPresented || !packEnabled || !Psyz_GpuGetSpriteAtlasesEnabled() ||
+        !peBackgroundGetWidescreen() || Psyz_VideoGetInternalResolution()<=1 ||
+        (!frontalView && !sideView && !stairsRight && !stairsLeft) || (unsigned)buffer>1 ||
+        (unsigned)sourceRow>=240 || (unsigned)row>=240) return;
+    int columns=(currentPack.right-currentPack.left)/16;
+    unsigned needed=columns-20;
+    if (needed>REFLECTION_TILE_CAPACITY-reflectionUsed[buffer]) return;
+    for (int x=currentPack.left;x<currentPack.right;x+=16) {
+        if (x>=0 && x<320) continue;
+        /* The metal strut is in front of the refracting glass. Its endpoints
+         * are measured in native screen coordinates in the camera 8 artwork. */
+        int beamStart=x<0 ? 58+x*65/100 : 78-(x-320)*145/100;
+        int beamEnd=x<0 ? beamStart+11 : beamStart-24;
+        int shift=(sourceRow-row-8)/3;
+        int sample=row+shift;
+        if (sample<0 || sample>=240 ||
+            (frontalView && row>=SDL_min(beamStart,beamEnd)-6 && row<=SDL_max(beamStart,beamEnd)+6)) continue;
+        int left=x, right=x+16;
+        if (stairsRight || stairsLeft) {
+            /* Clip glass on both the sampled and displayed row. The two
+             * staircase cameras see the near rail on opposite sides. */
+            int nearRail=stairsRight ? x>=320 : x<0;
+            int deepest=SDL_max(row,sample);
+            int extent=nearRail ? (38-deepest)*100/(stairsRight ? 94 : 91)
+                                : (stairsRight ? (94-deepest)*100/38 : (80-deepest)*100/53);
+            int postWidth=nearRail ? 7 : 5;
+            left=SDL_max(left,x<0 ? -extent : 320+postWidth);
+            right=SDL_min(right,x<0 ? -postWidth : 320+extent);
+            if (left>=right) continue;
+        }
+        ReflectionTile* tile=&reflectionTiles[buffer][reflectionUsed[buffer]++];
+        POLY_FT4* q=&tile->quad;
+        setPolyFT4(q);
+        setShadeTex(q,1);
+        setXY4(q,left-160,row-120,right-160,row-120,left-160,row-119,right-160,row-119);
+        int u0=left-x, u1=right-x;
+        setUV4(q,u0,sample,u1,sample,u0,sample+1,u1,sample+1);
+        q->tpage=getTPage(2,0,512,0);
+        unsigned cell=(sample/16)*columns+(x-currentPack.left)/16;
+        setlen(&tile->selection,3);
+        tile->selection.words[0]=0xf8a00000u|cell;
+        tile->selection.words[1]=(uint32_t)currentPack.key;
+        tile->selection.words[2]=(uint32_t)(currentPack.key>>32);
+        addPrim(slot,q);
+        addPrim(slot,&tile->selection);
+    }
+}
+
 void peBackgroundBeginFrame(int y)
 {
     nativeFrameRequired=peBackgroundConsumeNativeFrame(y);
     if(nativeFrameRequired)peBackgroundSetCoverage(y,0,320);
+    reflectionUsed[y!=0]=0;
     drawFrameIndex++;
     int slot=frameSlot(y);memset(&frameInfo[slot].info,0,sizeof frameInfo[slot].info);
     if(gpuAuditEnabled<0) {
@@ -211,7 +361,7 @@ static void dumpNative(uint64_t key)
     else fprintf(stderr,"[background] captured %016" PRIx64 "\n",key);
 }
 
-static int materialIsValid(const char* path,const PeBackgroundPack* pack,int checkNative)
+static int materialIsValid(const char* path,const PeBackgroundPack* pack,int checkNative,unsigned opaqueCells,const PeForegroundPack* foreground)
 {
     SDL_Surface* image=SDL_LoadPNG(path);
     if(!image)return 0;
@@ -219,9 +369,19 @@ static int materialIsValid(const char* path,const PeBackgroundPack* pack,int che
     SDL_DestroySurface(image);
     if(!rgba)return 0;
     int valid=rgba->w==16*68 && rgba->h==(int)((pack->cells+15)/16)*136;
+    unsigned char contourCells[960]={0};
+    if (foreground && foreground->background_key==UINT64_C(0x963487c0188714a3)) {
+        for (unsigned i=0;i<foreground->count;i++) {
+            const PeForegroundSource* source=&foreground->sources[i];
+            if (source->source_id!=36 && source->source_id!=37 && source->source_id!=44) continue;
+            unsigned count=((source->width+15)/16)*((source->height+15)/16);
+            if (source->first_cell+count<=sizeof contourCells)
+                memset(contourCells+source->first_cell,1,count);
+        }
+    }
     for(unsigned cell=0;cell<pack->cells && valid;cell++) {
         unsigned x=cell%16*68,y=cell/16*68;
-        for(unsigned row=0;row<68 && valid;row++) {
+        for(unsigned row=0;row<68 && valid && cell<opaqueCells && (cell>=sizeof contourCells || !contourCells[cell]);row++) {
             const unsigned char* pixels=(const unsigned char*)rgba->pixels+(y+row)*rgba->pitch+x*4;
             for(unsigned column=0;column<68;column++)if(pixels[column*4+3]!=255) {valid=0;break;}
         }
@@ -253,10 +413,13 @@ static int materialIsValid(const char* path,const PeBackgroundPack* pack,int che
     SDL_DestroySurface(rgba);return valid;
 }
 
+#include "hd_release_material.inc"
+
 static void preparePack(uint64_t key)
 {
     if(previousKey==key && !memcmp(packLocation,location,sizeof packLocation))return;
     previousKey=key;
+    movieAtlasReady=0;
     memcpy(packLocation,location,sizeof packLocation);
     /* One live background's atlas: room/view changes cannot accumulate GPU memory.
      * Missing/animated unmodified sources do not force an idle GPU wait. */
@@ -264,9 +427,17 @@ static void preparePack(uint64_t key)
     packAvailable=foregroundAvailable=0;
     if(!packEnabled || !*packRoot)return;
     char path[4352];
-    int n=snprintf(path,sizeof path,"%s/%016" PRIx64 ".pe2bg",packRoot,key);
+    char stem[96];
+    snprintf(stem,sizeof stem,"%016" PRIx64 "-%d-%d-%d-%d",key,location[0],location[1],location[2],location[3]);
+    int n=snprintf(path,sizeof path,"%s/%s.pe2bg",packRoot,stem);
     if(n<0 || n>=(int)sizeof path)return;
     FILE* file=fopen(path,"rb");
+    if(!file) {
+        snprintf(stem,sizeof stem,"%016" PRIx64,key);
+        n=snprintf(path,sizeof path,"%s/%s.pe2bg",packRoot,stem);
+        if(n<0 || n>=(int)sizeof path)return;
+        file=fopen(path,"rb");
+    }
     if(!file)return;
     unsigned char metadata[PE_BACKGROUND_META_BYTES+1];
     size_t bytes=fread(metadata,1,sizeof metadata,file);
@@ -274,7 +445,7 @@ static void preparePack(uint64_t key)
     if(failed || !peBackgroundParsePack(&currentPack,metadata,bytes,key)) {
         fprintf(stderr,"[background] invalid metadata for %016" PRIx64 "; using original\n",key);return;
     }
-    n=snprintf(path,sizeof path,"%s/%016" PRIx64 ".png",packRoot,key);
+    n=snprintf(path,sizeof path,"%s/%s.png",packRoot,stem);
     if(n<0 || n>=(int)sizeof path)return;
     /* Verify atlas extent against metadata before the shared GPU loader sees it. */
     unsigned char pngHeader[24];
@@ -289,7 +460,8 @@ static void preparePack(uint64_t key)
         }
         fclose(file);
     }
-    if(!valid || !materialIsValid(path,&currentPack,1) || Psyz_GpuLoadSpriteAtlas(key,path)!=1) {
+    if(!(valid && materialIsValid(path,&currentPack,1,currentPack.cells,NULL) && Psyz_GpuLoadSpriteAtlas(key,path)==1) &&
+       !loadReleaseMaterial(path,key,&currentPack,NULL)) {
         fprintf(stderr,"[background] unavailable atlas for %016" PRIx64 "; using original\n",key);return;
     }
     packAvailable=1;
@@ -310,7 +482,9 @@ static void preparePack(uint64_t key)
         if(!fseek(file,0,SEEK_END)) {long encoded=ftell(file);valid=encoded>=24 && encoded<=64*1024*1024 && peBackgroundCheckPngHeader(pngHeader,got,&dimensions);}
         fclose(file);
     }
-    if(!valid || !materialIsValid(path,&dimensions,0) || Psyz_GpuLoadSpriteAtlas(foregroundPack.atlas_key,path)!=1) {
+    const PeForegroundSource* extension = peBridgeSideExtension(&foregroundPack);
+    if(!(valid && materialIsValid(path,&dimensions,0,extension ? extension->first_cell : dimensions.cells,&foregroundPack) && Psyz_GpuLoadSpriteAtlas(foregroundPack.atlas_key,path)==1) &&
+       !loadReleaseMaterial(path,foregroundPack.atlas_key,&dimensions,&foregroundPack)) {
         fprintf(stderr,"[foreground] unavailable atlas; using original sprites\n");return;
     }
     foregroundAvailable=1;
@@ -375,6 +549,7 @@ void peBackgroundDraw(const void* source,int columns,int buffer_y,int offset_y)
         configured=1;
     }
     if(packDirty) {
+        movieAtlasReady=0;
         if(packAvailable)Psyz_GpuResetSpriteAtlases();
         packAvailable=foregroundAvailable=0;previousKey=0;packDirty=0;
     }
@@ -391,9 +566,24 @@ void peBackgroundDraw(const void* source,int columns,int buffer_y,int offset_y)
      * enabling wide without that plane would expose an unsqueezed LoadImage. */
     if(nativeFrameRequired || Psyz_VideoGetInternalResolution()<2) {peBackgroundSetCoverage(buffer_y,0,320);return;}
     preparePack(key);
+    int partial[4];
+    if (streamGetPartialMovieRect(partial) &&
+        (!packEnabled || !packAvailable || !peBackgroundGetWidescreen() ||
+         !loadMovieMaterial(partial[0],partial[1],partial[2],partial[3]))) {
+        peBackgroundSetCoverage(buffer_y,0,320);
+        return;
+    }
     if(!packAvailable && peBackgroundGetWidescreen())prepareNativePack(key);
     if(!packAvailable) { peBackgroundSetCoverage(buffer_y,0,320);return; }
-    int wide=peBackgroundSetCoverage(buffer_y,currentPack.left,currentPack.right);
+    /* The arrival overlay supplies a scrolling 640-pixel background on top
+     * of the blank view shared with several unrelated rooms. */
+    int arrivalPanorama=foregroundAvailable && location[0]==1 && location[1]==1 &&
+                        location[2]==15 && location[3]==1 && foregroundPack.count==3;
+    int consolePanorama=foregroundAvailable && location[0]==4 && location[1]==47 &&
+                        location[2]==20 && foregroundPack.count==3 && foregroundPack.sources[0].source_id==4000;
+    int panorama=arrivalPanorama || consolePanorama;
+    int wide=peBackgroundSetCoverage(buffer_y,panorama?-64:currentPack.left,
+                                     panorama?384:currentPack.right);
     DRAWENV saved;
     GetDrawEnv(&saved);
     DISPENV display;GetDispEnv(&display);
@@ -402,6 +592,194 @@ void peBackgroundDraw(const void* source,int columns,int buffer_y,int offset_y)
        (display.screen.h && display.screen.h!=240) || display.screen.y<0 || display.screen.y>2) {
         peBackgroundSetCoverage(buffer_y,0,320);return;
     }
+    /* In these shots the model or the animated lighting
+     * continues onto the visible portion of the extended background. */
+    int powerPlantAisle = location[0] == GAME_STAGE_SHELTER_NEO_ARK &&
+                         (location[1] == GAME_AREA_NEO_ARK_POWER_PLANT_1 ||
+                          location[1] == GAME_AREA_NEO_ARK_POWER_PLANT_2) &&
+                         location[2] >= 2 && location[2] <= 6 && location[3] == 1;
+    int substationAisle = location[0] == GAME_STAGE_SHELTER_NEO_ARK &&
+                          location[1] == GAME_AREA_NEO_ARK_SUBSTATION &&
+                          location[2] >= 4 && location[2] <= 8 && location[3] == 1;
+    int submarineGallery = location[0] == GAME_STAGE_SHELTER_NEO_ARK &&
+                           location[1] == GAME_AREA_NEO_ARK_SUBMARINE_GALLERY &&
+                           location[2] >= 2 && location[2] <= 7 && location[3] == 1;
+    int laboratoryLights = location[0] == GAME_STAGE_MINE_SHELTER &&
+                           location[1] == GAME_AREA_SHELTER_B2_LABORATORY &&
+                           location[2] >= 2 && location[2] <= 13 && location[2] != 11 && location[3] == 1;
+    int mainCorridorWater = location[0] == GAME_STAGE_MINE_SHELTER &&
+                            location[1] == GAME_AREA_SHELTER_B2_MAIN_CORRIDOR &&
+                            ((location[2] >= 2 && location[2] <= 7) || location[2] == 9 || location[2] == 13) && location[3] == 1;
+    int reservoirWater = location[0] == GAME_STAGE_MINE_SHELTER &&
+                         location[1] == GAME_AREA_SHELTER_B4_RESERVOIR &&
+                         location[2] >= 2 && location[2] <= 10;
+    int widePolygons = wide && (mainCorridorWater || reservoirWater || key == UINT64_C(0xe72d18dfdfbaf5ee) ||
+                                key == UINT64_C(0x055f76dd975ec103) || /* Dryfield motel room 2, actor in the doorway */
+                                key == UINT64_C(0x8c2766a85e298256) || /* Akropolis observatory, creature at left edge */
+                                key == UINT64_C(0x29d42e528099252c) || /* Akropolis observatory, lamp reflections */
+                                key == UINT64_C(0x36704ca61eb72028) || /* Akropolis forked road, garden lamp */
+                                key == UINT64_C(0x20e5f0747895e209) || /* Akropolis forked road, alternate garden lamp */
+                                key == UINT64_C(0x963487c0188714a3) || /* Akropolis bridge, shadow beside the lion plinth */
+                                key == UINT64_C(0x57f633678787d168) || /* Akropolis bridge, light behind railing */
+                                key == UINT64_C(0xdcafb0844c027bbd) || /* Akropolis promenade, actor at the doorway */
+                                key == UINT64_C(0x0a2b7244b945083c) || /* B1 main corridor, actor beside the ducts */
+                                key == UINT64_C(0xaa79cd387883a6bb) || /* MIST parking, fluorescent lights */
+                                key == UINT64_C(0x9b3f576093b4fdde) || /* MIST parking, cameras 5 and 18 */
+                                key == UINT64_C(0xedd6d505b56a33c0) || /* MIST parking, camera 10 */
+                                key == UINT64_C(0x40e255a5a2b550b7) || /* MIST parking, camera 11 */
+                                key == UINT64_C(0xd0040685e7f6e7ae) || /* MIST parking, camera 14 */
+                                key == UINT64_C(0x51993dd44e9122c0) || /* MIST parking, camera 18 */
+                                key == UINT64_C(0x85eaa87823a7b858) || /* Cafeteria, camera 12 */
+                                key == UINT64_C(0x5e136ea13eeeb86e) || /* Cafeteria, camera 18 */
+                                key == UINT64_C(0x99b2268b4b311259) || /* Cafeteria, camera 20 */
+                                key == UINT64_C(0x0add0ff91f44a1c6) ||
+                                laboratoryLights || powerPlantAisle || substationAisle || submarineGallery ||
+                                key == UINT64_C(0x616fbf43b7348ba7) ||
+                                key == UINT64_C(0xbccb07702185edb7) ||
+                                key == UINT64_C(0xdfd67ac4d8962587) ||
+                                key == UINT64_C(0xd36994e085dc224e) ||
+                                key == UINT64_C(0xabd5f44e29b7e523) ||
+                                key == UINT64_C(0xd43f574a402db485) ||
+                                key == UINT64_C(0xf72bb478cd034227) ||
+                                key == UINT64_C(0x347bcaa10f6388fd) ||
+                                key == UINT64_C(0x3c00ea8617d7804a) ||
+                                key == UINT64_C(0x059f82accf023007) ||
+                                key == UINT64_C(0x19914c4870c912c1) ||
+                                key == UINT64_C(0x8b021b5291024930) ||
+                                key == UINT64_C(0x80f4a2fff345d9b9) ||
+                                key == UINT64_C(0xf5e87556c2f2c1e1) ||
+                                key == UINT64_C(0xe46333e8362b17e1) ||
+                                key == UINT64_C(0x1f980b9cedae3f11) ||
+                                key == UINT64_C(0xf2594e0a2f28f6a3) ||
+                                key == UINT64_C(0xd7606ca4f8533a35) ||
+                                key == UINT64_C(0x47d42f51f11f61e1) ||
+                                key == UINT64_C(0x7577b5738b161b3c) ||
+                                ((location[0]==2 || location[0]==3) && location[1]==6 &&
+                                 (location[2]==2 || location[2]==3)) ||
+                                key == UINT64_C(0xaabe5dd8bb03b135) ||
+                                key == UINT64_C(0x43d2e26a69189431) ||
+                                key == UINT64_C(0x44f8cf025cdf6381) ||
+                                key == UINT64_C(0xf440d0c6f833ebc2) ||
+                                key == UINT64_C(0x02dec25293759773) ||
+                                key == UINT64_C(0x7860264ed97e3a24) ||
+                                key == UINT64_C(0x37a4b8e50653a3ca) ||
+                                key == UINT64_C(0xb22260f6f6809f73) ||
+                                key == UINT64_C(0x7915ff80bbfbc935) ||
+                                key == UINT64_C(0xbd4765839cad9ce1) ||
+                                key == UINT64_C(0x9007c87f39127f06) ||
+                                key == UINT64_C(0x24779e9caafe73eb) ||
+                                key == UINT64_C(0x1c55d3e6f2b09816) ||
+                                key == UINT64_C(0x98eca08224c2c57f) ||
+                                key == UINT64_C(0xc5e4a6fd27eccf0e) ||
+                                key == UINT64_C(0x45c35f753cd0231a) ||
+                                key == UINT64_C(0x8690fe54983509ee) ||
+                                key == UINT64_C(0xd128c4378a343866) ||
+                                key == UINT64_C(0x3bcdba71946b8af6) ||
+                                key == UINT64_C(0x5eb61be60d74a2b0) ||
+                                key == UINT64_C(0x3bee0cfcad7dc9e5) ||
+                                key == UINT64_C(0x427fcd57d00c5432) ||
+                                key == UINT64_C(0x7f36fbe4bd20a907) ||
+                                key == UINT64_C(0x51df0c8155297630) ||
+                                key == UINT64_C(0xf3de9971febbd91f) ||
+                                key == UINT64_C(0x4bcf1661e63600d5) ||
+                                key == UINT64_C(0x6721be75eeb71241) ||
+                                key == UINT64_C(0xb025000e4fa2e7b2) ||
+                                key == UINT64_C(0xaca424298bcbdc2c) ||
+                                key == UINT64_C(0xe8e2986ba7c3b5f8) ||
+                                key == UINT64_C(0x52ce6ba9345d58da) ||
+                                key == UINT64_C(0xded2f9787b38a25f) ||
+                                key == UINT64_C(0x7e4037536814bdef) ||
+                                key == UINT64_C(0x3c59b36e4fdd59d0) ||
+                                key == UINT64_C(0xd5e1c68d55ca089f) ||
+                                key == UINT64_C(0xc352d436d8d591a6) ||
+                                key == UINT64_C(0x33d427a78909a7c0) ||
+                                key == UINT64_C(0x6638f2cd5949a03d) ||
+                                key == UINT64_C(0xd979d49c772a3b34) ||
+                                key == UINT64_C(0x9ed67aa1c65ce6c2) ||
+                                key == UINT64_C(0xd0658473516c960c) ||
+                                key == UINT64_C(0xc2d66d077bf62021) ||
+                                key == UINT64_C(0xb2753a94e495a1a0) ||
+                                key == UINT64_C(0x521a6b6aa0ca85eb) ||
+                                key == UINT64_C(0x444a1ea081efccbf) ||
+                                key == UINT64_C(0x5f19d7f0a6645b13) ||
+                                key == UINT64_C(0xf947c7f62309fcc6) ||
+                                key == UINT64_C(0xffc5e5b7cd49cc98) ||
+                                key == UINT64_C(0x7a96dc8930b698b7) ||
+                                key == UINT64_C(0xd551c90754123f37) ||
+                                key == UINT64_C(0x7f7ef2c796593d7f) ||
+                                key == UINT64_C(0x9ddb808160945976) ||
+                                key == UINT64_C(0x9e3c1cc8dcc9492d) ||
+                                key == UINT64_C(0x38c7451dce779f4d) ||
+                                key == UINT64_C(0x4366c3eb5992dad8) ||
+                                key == UINT64_C(0xa1c92f895524ad09) ||
+                                key == UINT64_C(0x11a463e2736cb367) ||
+                                key == UINT64_C(0x3732573b56af7965) ||
+                                key == UINT64_C(0xb8fcb606230fc724) ||
+                                key == UINT64_C(0x12bfd62c18d90bc5) ||
+                                key == UINT64_C(0x5f1a5c1148432e71) ||
+                                key == UINT64_C(0x1d7a457ed3906299) ||
+                                key == UINT64_C(0xa6049e7455665270) ||
+                                key == UINT64_C(0xe8ca6ce8b2d4623f) ||
+                                key == UINT64_C(0xa509f6a24997e9a6) ||
+                                key == UINT64_C(0x92f9bbb20e70bd59) ||
+                                key == UINT64_C(0x219a84fb409716e3) ||
+                                key == UINT64_C(0x7f2cf266a990df16) ||
+                                key == UINT64_C(0x49b67e44e2ce724e) ||
+                                key == UINT64_C(0x00c6ebfa46d15695) ||
+                                key == UINT64_C(0x21e45dfdaa91b11f) ||
+                                key == UINT64_C(0xa466853e4706714d) ||
+                                key == UINT64_C(0x0ebcf04d045f28fd) ||
+                                key == UINT64_C(0x800d3baf161e1541) ||
+                                key == UINT64_C(0xed1802784cca0053) ||
+                                key == UINT64_C(0xae878387fe1c15be) ||
+                                key == UINT64_C(0x1013f2c00317d159) ||
+                                key == UINT64_C(0x216991feed9bbd31) ||
+                                key == UINT64_C(0x23093aa5c21e03e0) ||
+                                key == UINT64_C(0xc46127cf07a3e088) ||
+                                key == UINT64_C(0xf3632d0797a902d5) ||
+                                key == UINT64_C(0x64aa050e263b6c62) ||
+                                key == UINT64_C(0x82006a87cda6e121) ||
+                                key == UINT64_C(0x61ccd39910414bf1) ||
+                                key == UINT64_C(0xd1e8cd6be7a947c5) ||
+                                key == UINT64_C(0x3965737eb01d7bb4) ||
+                                key == UINT64_C(0xac06d2a46d38619b) ||
+                                key == UINT64_C(0x407589de592becec) ||
+                                key == UINT64_C(0x845f55c8bdae17e6) ||
+                                key == UINT64_C(0xea28f659e97a23cb) ||
+                                key == UINT64_C(0xf474d83f7272fead) ||
+                                key == UINT64_C(0x2969efdfb221bb4a) ||
+                                key == UINT64_C(0xbba53ec582c2654f) ||
+                                key == UINT64_C(0x8c0615ebd5abd18f) ||
+                                key == UINT64_C(0x712e0d79544bd818) ||
+                                key == UINT64_C(0x5a77e97fa18305a9) ||
+                                key == UINT64_C(0xfe8906ba05fcabdf) ||
+                                key == UINT64_C(0x91442c8ae2941e03) ||
+                                key == UINT64_C(0x20938c698a95aa3f) ||
+                                key == UINT64_C(0xca7aa19169f9e778) ||
+                                key == UINT64_C(0x1a7d5898be3d7fd8) ||
+                                key == UINT64_C(0x5795c0dfb3ebbf74) ||
+                                key == UINT64_C(0xec8e7706e53517f1) ||
+                                key == UINT64_C(0xefb38bdc91a3f3a4) ||
+                                key == UINT64_C(0x5decd98345844426) ||
+                                key == UINT64_C(0x41826a7fd18801b3) ||
+                                key == UINT64_C(0xd3ef6d6df39ea5ce) ||
+                                /* Dryfield night gas station: foreground beside the ammunition box. */
+                                key == UINT64_C(0xff08f7fb070b0817) ||
+                                key == UINT64_C(0xa7a2528291398ee6) ||
+                                neoArkSurfaceWaterPlate(key) ||
+                                /* Akropolis bridge: water beneath the two lion statues. */
+                                (key == UINT64_C(0x1c6929d514001ea6) && foregroundAvailable && peBridgeSideExtension(&foregroundPack)) ||
+                                key == UINT64_C(0x31daffe3cde8b021) ||
+                                key == UINT64_C(0xda701e2447c12fde) ||
+                                /* B1 freezer: floor mist in views 2 through 7. */
+                                key == UINT64_C(0x517ab99db12b8ff1) ||
+                                key == UINT64_C(0xca614c49b3dfa675) ||
+                                key == UINT64_C(0x9b193b8ea9497a0e) ||
+                                key == UINT64_C(0x326114c471f46412) ||
+                                key == UINT64_C(0x49c072101c5c24bd) ||
+                                key == UINT64_C(0x9b29f508826f49e6) ||
+                                key == UINT64_C(0x97ec98bc51dcb863));
+    Psyz_VideoSetWidescreenNativePolygons(!widePolygons);
     unsigned cell=0,used=0;
     void* first=NULL;
     void* previous=NULL;
@@ -451,6 +829,81 @@ void peBackgroundDraw(const void* source,int columns,int buffer_y,int offset_y)
         DrawPrim(&opaqueRestorePacket);DrawSync(0);peBackgroundSetCoverage(buffer_y,0,320);
     }
     if(first)materialPresented=1;
+    wideBackgroundTiles=wide ? used : 0;
+}
+
+/* Stream transfers update native VRAM after the background has been drawn.
+ * Replay the display-only tiles using the current decoded movie as a colour
+ * difference against the authored still. The native movie and OT stay intact. */
+static int loadMovieMaterial(int x,int y,int w,int h)
+{
+    int rect[]={x,y,w,h};
+    if(!movieAtlasReady || memcmp(rect,movieRect,sizeof rect)) {
+        memcpy(movieRect,rect,sizeof rect);
+        movieAtlasReady=-1;
+        char path[4352];
+        int n=snprintf(path,sizeof path,"%s/%016" PRIx64 "-%d-%d-%d-%d.movie.png",
+                       packRoot,currentPack.key,x,y,w,h);
+        if(n<0 || n>=(int)sizeof path)return 0;
+        FILE* f=fopen(path,"rb");
+        unsigned char header[24];
+        int full=f && fread(header,1,sizeof header,f)==sizeof header && peBackgroundCheckPngHeader(header,sizeof header,&currentPack);
+        if(f)fclose(f);
+        movieAtlasKey=~currentPack.key ^ ((uint64_t)x<<48) ^ ((uint64_t)y<<32) ^
+                      ((uint64_t)w<<16) ^ (unsigned)h;
+        if(!movieAtlasKey || movieAtlasKey==currentPack.key ||
+           (foregroundAvailable && movieAtlasKey==foregroundPack.atlas_key))return 0;
+        if((full && Psyz_GpuLoadSpriteAtlas(movieAtlasKey,path)==1) ||
+           loadReleaseMaterial(path,movieAtlasKey,&currentPack,NULL))movieAtlasReady=1;
+    }
+    return movieAtlasReady==1;
+}
+
+void peBackgroundPresentMovie(int bufferY,int x,int y,int w,int h)
+{
+    if(!materialPresented || !wideBackgroundTiles || !packEnabled ||
+       !peBackgroundGetWidescreen() || (bufferY!=0 && bufferY!=272) ||
+       frameInfo[frameSlot(bufferY)].info.key!=currentPack.key ||
+       x<0 || y<0 || w<=0 || h<=0 || x+w>320 || y+h>240)return;
+    if(!loadMovieMaterial(x,y,w,h))return;
+    for(unsigned i=0;i<wideBackgroundTiles;i++) {
+        tilePackets[i].selection.words[0]=0xf8c00000u|i;
+        tilePackets[i].selection.words[1]=(uint32_t)movieAtlasKey;
+        tilePackets[i].selection.words[2]=(uint32_t)(movieAtlasKey>>32);
+    }
+    DISPENV display;
+    unsigned height=beginWideRender(1,&display);
+    DrawOTag((OT_TYPE*)&tilePackets[0].mode);
+    DrawSync(0);
+    endWideRender(height,&display);
+}
+
+/* Insert HD tiles after the original texture sprite, in its own OT slot.
+ * The native sprite remains available to framebuffer reads and classic mode. */
+void peBackgroundQueueMovieTiles(void* slot, int buffer, int x, int y, int w, int h)
+{
+    static BackgroundTile movieTiles[2][480];
+    if (!materialPresented || !wideBackgroundTiles || !packEnabled ||
+        !peBackgroundGetWidescreen() || (unsigned)buffer > 1 ||
+        x < 0 || y < 0 || w <= 0 || h <= 0 || x+w > 320 || y+h > 240 ||
+        ((w|h)&15) || !loadMovieMaterial(x,y,w,h))
+        return;
+
+    unsigned columns=(currentPack.right-currentPack.left)/16;
+    for (int v=0; v<h; v+=16) for (int u=0; u<w; u+=16) {
+        unsigned cell=(y+v)/16*columns+(x+u-currentPack.left)/16;
+        BackgroundTile* tile=&movieTiles[buffer][v/16*(w/16)+u/16];
+        setSprt16(&tile->sprite);
+        setRGB0(&tile->sprite,128,128,128);
+        setXY0(&tile->sprite,x+u-160,y+v-120);
+        tile->sprite.u0=u; tile->sprite.v0=v; tile->sprite.clut=0;
+        setlen(&tile->selection,3);
+        tile->selection.words[0]=0xf8c00000u|cell;
+        tile->selection.words[1]=(uint32_t)movieAtlasKey;
+        tile->selection.words[2]=(uint32_t)(movieAtlasKey>>32);
+        addPrim((OT_TYPE*)slot,&tile->sprite);
+        addPrim((OT_TYPE*)slot,&tile->selection);
+    }
 }
 
 /* Opt-in settled survey or transient checkpoint. Ordinary gameplay skips both. */

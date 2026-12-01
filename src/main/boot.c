@@ -378,6 +378,18 @@ void bootInitCdAudio(void)
     cdAudioInit();
 }
 
+#ifdef __psyz
+#include <psyz/video.h>
+#include <string.h>
+#include "port/backgrounds.h"
+/* The game keeps a native 320x240 copy in the area's scratch slot. Pair it
+ * with the display-only copy for fades drawn over that same frozen frame. */
+static struct {
+    int valid,stage,area,left,right;
+    unsigned char native[320*240*2];
+} savedAreaDisplay;
+#endif
+
 void gfxCaptureAreaFrame(s32 stageId, s32 areaId, s32 bufferIndex, s32 auxHeapOffsetBytes)
 {
     RECT                frameRect;
@@ -396,6 +408,14 @@ void gfxCaptureAreaFrame(s32 stageId, s32 areaId, s32 bufferIndex, s32 auxHeapOf
     StoreImage(&frameRect, (u_long*)areaSlots[areaId].regionBase);
     DrawSync(0);
 
+#ifdef __psyz
+    savedAreaDisplay.valid=peBackgroundGetCoverage(frameRect.y,&savedAreaDisplay.left,&savedAreaDisplay.right) &&
+        Psyz_VideoCopyMenuFrame(frameRect.y,0);
+    if(savedAreaDisplay.valid) {
+        savedAreaDisplay.stage=stageId;savedAreaDisplay.area=areaId;
+        memcpy(savedAreaDisplay.native,areaSlots[areaId].regionBase,sizeof savedAreaDisplay.native);
+    }
+#endif
     _memConfigureCapturedFrameWorkspace(&areaSlots[areaId], auxHeapOffsetBytes);
 }
 
@@ -414,6 +434,15 @@ void gfxRestoreAreaFrame(s32 stageId, s32 areaId, s32 bufferIndex)
     frameRect.h = FILE_SYSTEM_IMAGE_HEIGHT;
     frameRect.x = 0;
     LoadImage(&frameRect, (u_long*)areaSlots[areaId].regionBase);
+#ifdef __psyz
+    int restored=0;
+    if(savedAreaDisplay.valid && savedAreaDisplay.stage==stageId && savedAreaDisplay.area==areaId &&
+       peBackgroundGetWidescreen() && !memcmp(savedAreaDisplay.native,areaSlots[areaId].regionBase,sizeof savedAreaDisplay.native)) {
+        DrawSync(0);
+        restored=Psyz_VideoCopyMenuFrame(frameRect.y,1);
+    }
+    peBackgroundSetCoverage(frameRect.y,restored?savedAreaDisplay.left:0,restored?savedAreaDisplay.right:320);
+#endif
 }
 
 void bootInitCd(void)

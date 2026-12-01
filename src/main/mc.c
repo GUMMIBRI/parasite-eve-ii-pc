@@ -1,6 +1,7 @@
 #include "mc.h"
 #include "port/asset_bind.h"
 #include "port/location_check.h"
+#include "main/session.h"
 
 #include <psyz.h>
 #include <romio.h>
@@ -982,6 +983,14 @@ static void _mcSeedNewGameRecords(void)
             openingSave->state.location.roomState = (u8)v[3];
             openingSave->state.location.warp      = (u8)v[4];
             openingSave->state.location.variant   = (u8)v[5];
+            /* Static captures of the cavern after its intro use its second
+             * placement set. The new-game path normally discards the saved
+             * variant when it synchronizes the area's placement records. */
+            if (getenv("PE2_SURVEY_TARGET") && v[0] == GAME_STAGE_MINE_SHELTER &&
+                v[1] == GAME_AREA_MINE_CAVERN && v[3] == 2 && v[5] == 2) {
+                gGameSession->applySaveVariant = 1;
+                gameFlagSetNibble(GAME_FLAG_MINE_CAVERN_INTRO_SEEN, 1);
+            }
         }
     }
 #endif

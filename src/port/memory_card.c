@@ -176,7 +176,7 @@ static long listFiles(long channel, CardFile* files, int* count, int* blocks)
         }
         char name[21];
         if (!gameName(entry->d_name, name) || !validName(name)) continue;
-        if (snprintf(path, sizeof(path), "%s/%s", directory, entry->d_name) >= sizeof(path)) { result = McErrCardInvalid; break; }
+        if ((size_t)snprintf(path, sizeof(path), "%s/%s", directory, entry->d_name) >= sizeof(path)) { result = McErrCardInvalid; break; }
         struct stat st;
         if (lstat(path, &st) != 0) { cardLog("cannot read", path); result = McErrCardInvalid; break; }
         if (!S_ISREG(st.st_mode)) continue;
@@ -204,7 +204,7 @@ static long storeFile(const char* path, const void* data, size_t bytes)
 {
     char temporary[PATH_MAX];
     const char* slash = strrchr(path, '/');
-    if (!slash || snprintf(temporary, sizeof(temporary), "%.*s/.write-XXXXXX", (int)(slash - path), path) >= sizeof(temporary)) return McErrCardInvalid;
+    if (!slash || (size_t)snprintf(temporary, sizeof(temporary), "%.*s/.write-XXXXXX", (int)(slash - path), path) >= sizeof(temporary)) return McErrCardInvalid;
     int fd = mkstemp(temporary);
     if (fd < 0) { cardLog("cannot create a file in the folder of", path); return McErrCardInvalid; }
     const unsigned char* cursor = data;
