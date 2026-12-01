@@ -38,6 +38,25 @@ static int thinTriangleLinked(short width, int swap, int reverse)
     return 0;
 }
 
+static int thinQuadLinked(short width, int mirrored, int folded, int reverse)
+{
+    SVECTOR verts[4] = {{0,0,0,0}, {width,0,0,0}, {0,32,0,0}, {width,32,0,0}};
+    SVECTOR normal = {0,0,4096,0};
+    POLY_GT4 packet = {0};
+    OT_TYPE ot[1024] = {0};
+    const u32 stride = sizeof(SVECTOR);
+    unsigned bottom = mirrored ^ folded; /* Swap one edge to fold the quad. */
+    u32 el[4] = {(mirrored * stride) | ((1u - mirrored) * stride << 16),
+                 ((2u + bottom) * stride) | ((3u - bottom) * stride << 16), 0, 0};
+    TmdStreamWorkspace ws = {.primWrite=(u8*)&packet, .verts=verts, .normals=&normal,
+                             .ot=ot, .elemCount=1, .elemStride=4};
+    tmdDrawStreamGt4(&ws, reverse ? TMD_OBJECT_REVERSE_CULLING : 0, el);
+    for (int i = 0; i < 1024; ++i) {
+        if (ot[i].tag == (u_long)&packet) return 1;
+    }
+    return 0;
+}
+
 int main(void)
 {
     static OT_TYPE ot[1024];
@@ -161,6 +180,7 @@ int main(void)
     Psyz_VideoSetGeometryCorrection(1);
     Psyz_VideoSetInternalResolution(1);
     if (thinTriangleLinked(3, 0, 0)) FAIL("native rounded-zero triangle");
+    if (thinQuadLinked(3, 0, 0, 0)) FAIL("native rounded-zero quad");
     if (Psyz_VideoGetGeometryCorrection()) {
         /* The GL backend exposes integer positioning only. */
         Psyz_VideoSetInternalResolution(4);
@@ -169,8 +189,15 @@ int main(void)
         if (!thinTriangleLinked(3, 1, 1)) FAIL("enhanced mirrored triangle");
         if (thinTriangleLinked(3, 0, 1)) FAIL("enhanced mirrored back triangle");
         if (thinTriangleLinked(0, 0, 0)) FAIL("truly degenerate triangle");
+        if (!thinQuadLinked(3, 0, 0, 0)) FAIL("enhanced front quad");
+        if (thinQuadLinked(3, 1, 0, 0)) FAIL("enhanced back quad");
+        if (!thinQuadLinked(3, 1, 0, 1)) FAIL("enhanced mirrored quad");
+        if (thinQuadLinked(3, 0, 0, 1)) FAIL("enhanced mirrored back quad");
+        if (thinQuadLinked(3, 0, 1, 0)) FAIL("folded rounded-zero quad");
+        if (thinQuadLinked(0, 0, 0, 0)) FAIL("truly degenerate quad");
         Psyz_VideoSetGeometryCorrection(0);
         if (thinTriangleLinked(3, 0, 0)) FAIL("integer-only enhanced triangle");
+        if (thinQuadLinked(3, 0, 0, 0)) FAIL("integer-only enhanced quad");
     }
     puts("tmd ops OK");
     return 0;

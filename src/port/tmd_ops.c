@@ -379,6 +379,21 @@ u32* tmdDrawStreamGt3(TmdStreamWorkspace* ws, s32 flags, u32* el)
     return gt3(ws, el, colour, (flags & TMD_OBJECT_REVERSE_CULLING) != 0);
 }
 
+/* At the native grid both halves have zero area. Require all four packet
+ * projections and the same enhanced facing on both halves of the GPU quad. */
+static int collapsedGt4Visible(const POLY_GT4 *p, int reverse)
+{
+    if (!Psyz_VideoGetGeometryCorrection() || Psyz_VideoGetInternalResolution() < 2) return 0;
+    u32 xy0, xy1, xy2, xy3;
+    memcpy(&xy0, &p->x0, sizeof(xy0));
+    memcpy(&xy1, &p->x1, sizeof(xy1));
+    memcpy(&xy2, &p->x2, sizeof(xy2));
+    memcpy(&xy3, &p->x3, sizeof(xy3));
+    int a = Psyz_GtePgxpNclip3(&p->x0, xy0, &p->x1, xy1, &p->x2, xy2, 0);
+    int b = Psyz_GtePgxpNclip3(&p->x1, xy1, &p->x3, xy3, &p->x2, xy2, 0);
+    return reverse ? a < 0 && b < 0 : a > 0 && b > 0;
+}
+
 /* Gouraud textured quad, per-corner normals. */
 static u32* gt4(TmdStreamWorkspace* ws, u32* el, u32 colour, int reverse)
 {
@@ -412,12 +427,13 @@ static u32* gt4(TmdStreamWorkspace* ws, u32* el, u32 colour, int reverse)
             /* Ordinary walk keeps MAC0 < 0 first, then MAC0 > 0 on the fallback; reversed flips both. */
             int firstOk = reverse ? mac0 > 0 : mac0 < 0;
             if (!firstOk) {
+                s32 firstArea = mac0;
                 Psyz_GteDataWrite(14, (u32)(u16)p->x3 | ((u32)(u16)p->y3 << 16));
                 Psyz_GteNclip();
                 mac0 = (s32)Psyz_GteDataRead(24);
-                if (reverse ? mac0 >= 0 : mac0 <= 0) {
-                    continue;
-                }
+                int secondOk = reverse ? mac0 < 0 : mac0 > 0;
+                if (!firstArea && !mac0) secondOk = collapsedGt4Visible(p, reverse);
+                if (!secondOk) continue;
             }
         }
         Psyz_GteAvsz4();
