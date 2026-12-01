@@ -37,7 +37,7 @@ jobs:
         run: tools/ci/check_no_game_data.sh
       - name: Build
         run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DPE2_HD_BACKGROUNDS=ON
           cmake --build build --parallel 4 --target parasite-eve-ii-pc host_tests
       - name: Host regression tests
         env:
@@ -83,7 +83,7 @@ jobs:
       - name: Install Linux build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build pkg-config libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgl1-mesa-dev libasound2-dev libpulse-dev libudev-dev libdbus-1-dev libdecor-0-dev libvulkan-dev libxtst-dev libxinerama-dev wayland-protocols libdrm-dev libgbm-dev libgles2-mesa-dev
+          sudo apt-get install -y ninja-build pkg-config libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgl1-mesa-dev libasound2-dev libpulse-dev libudev-dev libdbus-1-dev libdecor-0-dev libvulkan-dev libxtst-dev libxinerama-dev wayland-protocols libdrm-dev libgbm-dev libgles2-mesa-dev libcurl4-openssl-dev
       - name: Fetch PsyZ and SDL
         run: |
           git submodule update --init third_party/psyz
@@ -92,7 +92,7 @@ jobs:
         run: tools/ci/check_no_game_data.sh
       - name: Build
         run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DPE2_HD_BACKGROUNDS=ON
           cmake --build build --parallel 4 --target parasite-eve-ii-pc host_tests
       - name: Host regression tests
         env:
@@ -156,7 +156,7 @@ jobs:
           git -C third_party/psyz submodule update --init external/SDL
       - name: Build
         run: |
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DPE2_HD_BACKGROUNDS=ON
           cmake --build build --parallel 2 --target parasite-eve-ii-pc portable_graphics_tests portable_audio_tests portable_gameplay_tests
       # Filesystem host tests currently require POSIX APIs; run the portable regressions on Windows.
       - name: Portable host regression tests
