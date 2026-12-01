@@ -18,6 +18,7 @@
 #include <libgpu.h>
 #include <libgte.h>
 #include <psyz/gte.h>
+#include <psyz/video.h>
 #include "port/model_cull.h"
 
 enum {
@@ -49,6 +50,34 @@ static void storeXy(short* dst, unsigned sxyReg)
      * to this exact packet address. Plain halfword stores lose that ownership
      * and the renderer deliberately does not guess by matching screen XY. */
     Psyz_GteStoreSxyTo(sxyReg, dst);
+}
+
+/* Only resolve a zero native area. A thin triangle may still cover samples
+ * with subpixel positions. Use temporary coordinates so a rejected face
+ * cannot stamp a packet that another primitive may reuse. */
+static s32 preciseTriangleFacing(void)
+{
+    u32 xy[3];
+    for (unsigned i = 0; i < 3; ++i) {
+        /* An untracked FIFO store cannot inherit an earlier stack record. */
+        Psyz_GteCopyPgxpSxy(NULL, &xy[i], 0);
+        Psyz_GteStoreSxyTo(12 + i, &xy[i]);
+    }
+    s32 facing = Psyz_GtePgxpNclip3(&xy[0], xy[0], &xy[1], xy[1], &xy[2], xy[2], 0);
+    for (unsigned i = 0; i < 3; ++i) {
+        Psyz_GteCopyPgxpSxy(NULL, &xy[i], 0);
+    }
+    return facing;
+}
+
+static int triangleFacesViewer(int reverse)
+{
+    Psyz_GteNclip();
+    s32 facing = (s32)Psyz_GteDataRead(24);
+    if (!facing && Psyz_VideoGetGeometryCorrection() && Psyz_VideoGetInternalResolution() > 1) {
+        facing = preciseTriangleFacing();
+    }
+    return reverse ? facing < 0 : facing > 0;
 }
 
 /* Store RGB FIFO entry `reg` (20..22) as a packet colour word: r, g, b, code. */
@@ -86,8 +115,7 @@ u32* tmdDrawStreamPrimG3CornerNormals(TmdStreamWorkspace* ws, s32 flags, u32* el
         if (Psyz_GteReadflg() < 0) {
             continue;
         }
-        Psyz_GteNclip();
-        if ((s32)Psyz_GteDataRead(24) <= 0) {
+        if (!triangleFacesViewer(0)) {
             continue;
         }
         storeXy(&p->x0, 12);
@@ -180,8 +208,7 @@ u32* tmdDrawStreamPrimG3(TmdStreamWorkspace* ws, s32 flags, u32* el)
         if (Psyz_GteReadflg() < 0) {
             continue;
         }
-        Psyz_GteNclip();
-        if ((s32)Psyz_GteDataRead(24) <= 0) {
+        if (!triangleFacesViewer(0)) {
             continue;
         }
         storeXy(&p->x0, 12);
@@ -321,12 +348,8 @@ static u32* gt3(TmdStreamWorkspace* ws, u32* el, u32 colour, int reverse)
         if (Psyz_GteReadflg() < 0) {
             continue;
         }
-        Psyz_GteNclip();
-        {
-            s32 mac0 = (s32)Psyz_GteDataRead(24);
-            if (reverse ? mac0 >= 0 : mac0 <= 0) {
-                continue;
-            }
+        if (!triangleFacesViewer(reverse)) {
+            continue;
         }
         storeXy(&p->x0, 12);
         storeXy(&p->x1, 13);
@@ -442,8 +465,7 @@ static u32* gt3OneNormal(TmdStreamWorkspace* ws, u32* el, u32 colour)
         if (Psyz_GteReadflg() < 0) {
             continue;
         }
-        Psyz_GteNclip();
-        if ((s32)Psyz_GteDataRead(24) <= 0) {
+        if (!triangleFacesViewer(0)) {
             continue;
         }
         storeXy(&p->x0, 12);
@@ -557,8 +579,7 @@ u32* tmdDrawStreamPrimGt3CornerColors(TmdStreamWorkspace* ws, s32 flags, u32* el
         if (Psyz_GteReadflg() < 0) {
             continue;
         }
-        Psyz_GteNclip();
-        if ((s32)Psyz_GteDataRead(24) <= 0) {
+        if (!triangleFacesViewer(0)) {
             continue;
         }
         storeXy(&p->x0, 12);
