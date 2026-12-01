@@ -16,6 +16,7 @@
  * aliases here so it cannot replace the game's pointer-width word. */
 #ifndef _BSDTYPES_DEFINED
 #define _BSDTYPES_DEFINED
+typedef unsigned int u_int;
 typedef unsigned long HostWinULong;
 typedef unsigned long long u_int64;
 #endif
