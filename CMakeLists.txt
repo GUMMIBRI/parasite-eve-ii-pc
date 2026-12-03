@@ -270,6 +270,9 @@ else()
     target_link_options(scene_sector_test PRIVATE -Wl,--gc-sections -Wl,--allow-multiple-definition)
 endif()
 
+add_executable(wardrobe_test EXCLUDE_FROM_ALL tests/wardrobe_test.c src/port/wardrobe.c)
+target_include_directories(wardrobe_test PRIVATE include)
+
 add_executable(area_resource_test EXCLUDE_FROM_ALL tests/area_resource_test.c src/gameplay/area_cd.c)
 target_include_directories(area_resource_test PRIVATE include include/decomp)
 target_compile_definitions(area_resource_test PRIVATE __psyz SKIP_ASM)

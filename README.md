@@ -105,6 +105,8 @@ by Square Enix. The screenshots show the game running from the author's own disc
 
 ## Experimental native PS5 source integration
 
+In the PS5 Graphics menu, **Aya's wardrobe** offers Akropolis, Dryfield, Starter outfit and Training. Your selection is stored in the port settings and takes effect at the next character-resource load. Choose **Story outfit** to follow the story again.
+
 An opt-in public-runtime build recipe is described in
 [docs/PS5_HOST.md](docs/PS5_HOST.md). It is a draft source integration awaiting
 native console feedback, not a playable PS5 release. Desktop defaults and
