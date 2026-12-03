@@ -254,6 +254,7 @@ target_include_directories(parasite-eve-ii-pc PRIVATE include include/decomp src
 target_compile_definitions(parasite-eve-ii-pc PRIVATE __psyz SKIP_ASM)
 target_link_libraries(parasite-eve-ii-pc PRIVATE psyz)
 target_sources(parasite-eve-ii-pc PRIVATE src/port/spu_voice_attributes.c)
+target_sources(parasite-eve-ii-pc PRIVATE src/port/wardrobe.c)
 target_sources(parasite-eve-ii-pc PRIVATE src/port/host_ui.c)
 target_sources(parasite-eve-ii-pc PRIVATE src/port/hd_background.c)
 target_sources(parasite-eve-ii-pc PRIVATE src/port/qol_controls.c)

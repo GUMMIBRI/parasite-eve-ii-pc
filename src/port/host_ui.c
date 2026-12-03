@@ -21,6 +21,7 @@
 #ifdef PE2_PS5_HOST
 #include "port/ps5_paths.h"
 #include "port/analog_controls.h"
+#include "port/wardrobe.h"
 #include <errno.h>
 #include <psyz/font_profiles.h>
 #endif
@@ -43,6 +44,9 @@ typedef struct { float r,g,b,a; } Color;
 typedef struct { int open,page,row,scroll,dirty,quit,capture; } HostOverlayState;
 /* The panel always shows this many rows, so its height, tab bar and footer stay put when the page changes. */
 enum { VISIBLE_ROWS=8 };
+#ifdef PE2_PS5_HOST
+enum { GRAPHICS_WARDROBE=28 };
+#endif
 static const Color kPanel={0.075f,0.082f,0.102f,0.96f}, kText={0.93f,0.95f,0.98f,1},
     kMuted={0.60f,0.65f,0.73f,1}, kAccent={0.27f,0.62f,1,1};
 #include "ui/paint.h"
@@ -121,7 +125,7 @@ static SDL_Window* uiWindow;
 static int rowCount(void) {
     return s_overlayState.page==0?
 #ifdef PE2_PS5_HOST
-        28:
+        GRAPHICS_WARDROBE+1:
 #else
         8:
 #endif
@@ -170,6 +174,7 @@ static void saveOptions(void) {
         Psyz_VideoGetModelFiltering(),Psyz_VideoGetDynamicLighting(),Psyz_AudioGetOutputVolume());
 #ifdef PE2_PS5_HOST
     fprintf(f,"always_run=%d\n",peAlwaysRun());
+    fprintf(f,"wardrobe=%d\n",peWardrobeGet());
     fprintf(f,"hd_characters=%d\nmenu_font=%u\ndialogue_font=%u\nanalog_mode=%d\nanalog_run_threshold=%u\n",
         pe_hd_preference,Psyz_GpuGetFontStyle(PSYZ_FONT_MENU),Psyz_GpuGetFontStyle(PSYZ_FONT_DIALOGUE),peAnalogControlsMode(),peAnalogRunThreshold());
     fprintf(f,"hd_backgrounds=%d\n",pe_hd_background_preference);
@@ -285,6 +290,7 @@ static void loadOptions(void) {
         else if(!strcmp(line,"movie_framing") && n>=0 && n<=1){Psyz_VideoSetMovieFraming((int)n);Psyz_VideoSetMovieBlur(n==0);}
         else if(!strcmp(line,"gameplay_fill") && n>=0 && n<=1)Psyz_VideoSetGameplayFill((int)n);
         else if(!strcmp(line,"hd_characters") && n>=0 && n<=1) pe_hd_preference=(int)n;
+        else if(!strcmp(line,"wardrobe") && n>=0 && n<PE_WARDROBE_COUNT) peWardrobeSet((int)n);
         else if(!strcmp(line,"hd_backgrounds") && n>=0 && n<=1) pe_hd_background_preference=(int)n;
         else if(!strcmp(line,"ui_font") && n>=0 && n<=1) legacy_font=(int)n;
         else if(!strcmp(line,"menu_font") && n>=0 && n<=3) menu_font=(int)n;
@@ -404,7 +410,7 @@ static void rowText(int row,char label[128],char value[256]) {
             ,"HD player textures","Menu font","HD backgrounds","Dialogue font",
             "Display filter","FSR1 spatial upscale","FSR1 sharpness","FSR1 status","Model fill lighting",
             "Movie cleanup","Movie framing","Fill the TV","Show display FPS","Smooth presentation",
-            "Player shadow","Particle lights","Extra spark geometry","Presentation","Effect precision","Expanded backgrounds"
+            "Player shadow","Particle lights","Extra spark geometry","Presentation","Effect precision","Expanded backgrounds","Aya's wardrobe"
 #endif
         };
         strcpy(label,labels[row]);
@@ -445,6 +451,7 @@ static void rowText(int row,char label[128],char value[256]) {
         if(row==24){static const char *names[]={"Original","Hybrid","New geometry"};int n=Pe2ParticleGeometryGetMode();strcpy(value,names[n>=0&&n<3?n:0]);}
         if(row==25)strcpy(value,PeVisualPresentationName());
         if(row==27)snprintf(value,256,"%s",Psyz_GpuWideBackgroundStatus());
+        if(row==GRAPHICS_WARDROBE) snprintf(value,256,"%s",peWardrobeName(peWardrobeGet()));
         if(row==26)strcpy(value,Psyz_VideoGetEffectGeometryCorrection()?"On":"Off");
 #endif
     } else if(s_overlayState.page==2) {
@@ -566,6 +573,7 @@ static void paintPanel(OverlaySurface* surface,OverlayLayout* layout) {
     if(s_overlayState.page==5)detail=PeModHelp(s_overlayState.row);
     if(s_overlayState.page==0 && s_overlayState.row==25)detail=PeVisualStatus();
     if(s_overlayState.page==0 && s_overlayState.row==27)detail="Needs exact compatible expanded-room art; unsupported rooms keep original proportions.";
+    if(s_overlayState.page==0 && s_overlayState.row==GRAPHICS_WARDROBE)detail="Wardrobe changes apply the next time Aya's outfit loads.";
     if(s_overlayState.page==0 && s_overlayState.row==26)detail="Subpixel precision for supported effects; gameplay timing stays original.";
     if(s_overlayState.page==0 && (s_overlayState.row==9 || s_overlayState.row==11))detail="Original spacing; unsupported text keeps the original font. Needs 2x or above.";
 #endif
@@ -667,6 +675,7 @@ static void changeRow(int direction,int activate) {
         if(r==24)Pe2ParticleGeometrySetMode((Pe2ParticleGeometryGetMode()+3+direction)%3);
         if(r==25)PeVisualSetPresentation(!PeVisualGetPresentation());
         if(r==27)PeWideSetRequested(!Psyz_VideoGetWidescreen());
+        if(r==GRAPHICS_WARDROBE) peWardrobeSet((peWardrobeGet()+direction+PE_WARDROBE_COUNT)%PE_WARDROBE_COUNT);
         if(r==26)Psyz_VideoSetEffectGeometryCorrection(!Psyz_VideoGetEffectGeometryCorrection());
 #endif
     } else if(s_overlayState.page==2) {
