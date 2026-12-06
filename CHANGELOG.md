@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.0
+
+- HD backgrounds in the regular release: **Esc → Mods → Download / update HD pack** downloads, checks and activates the optional work-in-progress widescreen background pack (backgrounds plus foreground and movie overlays), with cancellation and verification of installed files. A pack extracted by hand can be chosen under **Mods → Background pack**. Use **Widescreen (16:9)** and **Picture detail 2×** or higher.
+- Fix characters and other models vanishing in widescreen when they stood in the left half of the screen (#11): the off-screen check assumed the screen started at x = 0, while the game draws around a centred origin.
+- Fix a crash when discarding an item attached to the armor (#10).
+- Optional screen-relative field movement (**Controls → Field movement**): Aya walks toward the pressed direction or the left stick as seen by the current camera. The original tank controls stay the default. Contributed by GUMMIBRI (#14).
+- Keep compressed (LZSS) disc data inside its destination when the input resumes across reads (#12, GUMMIBRI).
+
 ## 0.3.9
 
 - Fix story events that stopped working after loading a save without restarting the game: the Akropolis SWAT officer skipped "Freeze!" and the cafeteria key, and No. 9 did not jump down in Dryfield. The PS1 reloads every stage and room overlay from the disc after a reset; the port's overlays stay in memory, so their state now returns to its initial values on each return to the title.

@@ -11,11 +11,11 @@ PlayStation runtime library (Psy-Q) on top of SDL3. It follows the architecture 
 
 ## Status
 
-**Pre-alpha.** The [0.3.9-alpha release](https://github.com/khasinski/parasite-eve-ii-pc/releases/tag/0.3.9) has downloads for macOS (Apple silicon, signed and notarized), Linux (x86-64 and ARM64) and Windows (experimental), plus a save editor. The game boots from your disc images and plays the
+**Pre-alpha.** The [0.4.0-alpha release](https://github.com/khasinski/parasite-eve-ii-pc/releases/tag/0.4.0) has downloads for macOS (Apple silicon, signed and notarized), Linux (x86-64 and ARM64) and Windows (experimental), plus a save editor. The game boots from your disc images and plays the
 opening movie, the title screen and New Game. Recorded New Game input reaches the Acropolis helicopter landing pad,
 including No. 9 combat and transformer damage. Native gameplay and save/reload have since been exercised through Dryfield and into the Shelter Laboratory on macOS; later story progression remains unverified.
 
-The [macOS HD preview](https://github.com/khasinski/parasite-eve-ii-pc/releases/tag/hd-preview-1401.3) adds optional widescreen backgrounds. Open **Esc → Mods → Download / update HD pack**, then select **2×** or higher in Graphics. To install manually, extract the ZIP from the [background pack page](https://pe.polanka.ovh/pe2/) and choose the extracted folder under **Mods → Background pack**. The artwork is a work in progress.
+Optional widescreen HD backgrounds are installed from the game. Open **Esc → Mods → Download / update HD pack**, then select **2×** or higher in Graphics. To install manually, extract the ZIP from the [background pack page](https://pe.polanka.ovh/pe2/) and choose the extracted folder under **Mods → Background pack**. The artwork is a work in progress.
 
 Known limits:
 
