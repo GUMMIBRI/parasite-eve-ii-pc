@@ -2499,7 +2499,12 @@ void itemMenuDiscardTask(Task* task)
     UiObject*         confirmationMenu;
 
     selectedRow = gItemMenuSelectedRow;
-    itemId      = selectedRow->itemId;
+    if (selectedRow == NULL) {
+        // Port: discarding an attached item empties its armor slot, and that slot's
+        // row clears the selection before this dialog closes. The PS1 read address 0.
+        return;
+    }
+    itemId = selectedRow->itemId;
 
     object            = task->spawnArg2.pointer;
     object->result    = USER_INTERFACE_RESULT_NONE;
