@@ -25,7 +25,7 @@ identity=${PE_SIGN_IDENTITY:-$(security find-identity -v -p codesigning | sed -n
 echo "signing as: $identity"
 
 tools/ci/check_no_game_data.sh
-cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release
+cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release -DPE2_HD_BACKGROUNDS=ON
 cmake --build build-release --parallel --target parasite-eve-ii-pc
 
 out=dist
