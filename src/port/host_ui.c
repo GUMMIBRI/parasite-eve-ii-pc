@@ -20,6 +20,7 @@
 #include <string.h>
 #include <psyz.h>
 #include <psyz/audio.h>
+#include <psyz/input.h>
 #include <psyz/cd.h>
 #include <psyz/video.h>
 #include <psyz/overlay.h>
@@ -27,6 +28,7 @@
 #include <psyz/overlay_sdl3_gpu.h>
 #include <libgpu.h>
 #include "port/host_ui.h"
+#include "port/field_controls.h"
 #include "port/backgrounds.h"
 #include "port/disc_assets.h"
 #include "port/asset_bind.h"
@@ -150,13 +152,29 @@ static void initHdDownload(void) {
     atexit(stopHdDownload);
 }
 #endif
+/* Only the optional movement mode needs axes. Keep other controller kinds and
+ * the original digital default across mode changes. */
+static int screenRelative, enabledAnalogPad;
+int peScreenRelativeMovement(void) { return screenRelative; }
+static void setScreenRelativeMovement(int enabled) {
+    PsyzControllerKind kind = Psyz_PadsSetKind(0, 0, PSYZ_CTRL_QUERY_KIND);
+    if (enabled && kind == PSYZ_CTRL_DIGITAL_PAD) {
+        Psyz_PadsSetKind(0, 0, PSYZ_CTRL_ANALOG_PAD);
+        enabledAnalogPad = 1;
+    } else if (!enabled && enabledAnalogPad) {
+        if (kind == PSYZ_CTRL_ANALOG_PAD) Psyz_PadsSetKind(0, 0, PSYZ_CTRL_DIGITAL_PAD);
+        enabledAnalogPad = 0;
+    }
+    screenRelative = enabled;
+}
+
 #define MOD_ROWS 4
 
 static int pageCount(void) { return HD_FEATURES ? 5 : 4; }
 
 static int rowCount(void) {
     if(s_overlayState.page==4)return MOD_ROWS;
-    return s_overlayState.page==0?8:s_overlayState.page==2?1:s_overlayState.page==1?16:2;
+    return s_overlayState.page==0?8:s_overlayState.page==2?1:s_overlayState.page==1?17:2;
 }
 
 static int maxScroll(void) { int n=rowCount()-VISIBLE_ROWS; return n>0?n:0; }
@@ -170,7 +188,7 @@ static void ensureRowVisible(void) {
         s_overlayState.scroll=s_overlayState.row-VISIBLE_ROWS+1;
 }
 
-static void setPage(int page) { s_overlayState.page=page;s_overlayState.row=0;s_overlayState.scroll=0; }
+static void setPage(int page) { s_overlayState.page=page;s_overlayState.row=0;s_overlayState.scroll=0;s_overlayState.capture=0; }
 
 static void applyWidescreen(int enabled) {
     if(enabled) {
@@ -192,6 +210,7 @@ static void saveOptions(unsigned scale) {
         Psyz_VideoGetDitheringMode(),Psyz_VideoGetGeometryCorrection(),Psyz_VideoGetAntialiasing(),
         Psyz_VideoGetModelFiltering(),Psyz_VideoGetDynamicLighting(),Psyz_AudioGetOutputVolume());
     fprintf(f,"hd_backgrounds=%d\nhd_background_path=%s\n",hdEnabled,hdPackPath);
+    fprintf(f,"screen_relative_movement=%d\n",screenRelative);
     for(unsigned i=0;i<16;i++) fprintf(f,"key%u=%d\n",i,Psyz_GetKeyboardBinding_SDL3(i));
     int failed=ferror(f); if(fclose(f)) failed=1;
     /* rename() cannot replace an existing file on Windows; SDL_RenamePath can. */
@@ -227,6 +246,7 @@ static unsigned loadOptions(void) {
         else if(!strcmp(line,"aspect") && n>=0 && n<=1) Psyz_VideoSetAspectMode(n);
         else if(!strcmp(line,"widescreen") && n>=0 && n<=1) widescreen=(int)n;
         else if(!strcmp(line,"hd_backgrounds") && n>=0 && n<=1) hdEnabled=(int)n;
+        else if(!strcmp(line,"screen_relative_movement") && n>=0 && n<=1) setScreenRelativeMovement((int)n);
         else if(!strcmp(line,"dither") && n>=0 && n<=1) Psyz_VideoSetDitheringMode(n);
         else if(!strcmp(line,"geometry") && n>=0 && n<=1) Psyz_VideoSetGeometryCorrection(n);
         else if(!strcmp(line,"aa") && n>=0 && n<=1) Psyz_VideoSetAntialiasing(n);
@@ -497,9 +517,14 @@ static void rowText(int row,char label[128],char value[256]) {
     } else if(s_overlayState.page==2) {
         snprintf(label,128,"Master volume");snprintf(value,256,"%u%%",Psyz_AudioGetOutputVolume());
     } else if(s_overlayState.page==1) {
-        snprintf(label,128,"%s",buttons[row]);
-        snprintf(value,256,"%s",s_overlayState.capture && row==s_overlayState.row?"Press a key...":
-            SDL_GetScancodeName(Psyz_GetKeyboardBinding_SDL3(row)));
+        if(row==0) {
+            strcpy(label,"Field movement");
+            strcpy(value,screenRelative?"Screen-relative":"Original tank");
+            return;
+        }
+        strcpy(label,buttons[row-1]);
+        snprintf(value,256,"%s",s_overlayState.capture==row?"Press a key...":
+            SDL_GetScancodeName(Psyz_GetKeyboardBinding_SDL3(row-1)));
     } else {
         snprintf(label,128,"Disc %d",row+1);
         const char* p=strrchr(discPaths[row],'/'); p=p?p+1:discPaths[row];
@@ -592,7 +617,10 @@ static void changeRow(int direction,int activate) {
     } else if(s_overlayState.page==2) {
         int n=(int)Psyz_AudioGetOutputVolume()+direction*5;
         Psyz_AudioSetOutputVolume(n<0?0:n>100?100:n);
-    } else if(s_overlayState.page==1 && activate)s_overlayState.capture=1;
+    } else if(s_overlayState.page==1) {
+        if(r==0) { s_overlayState.capture=0;setScreenRelativeMovement(!screenRelative); }
+        else if(activate)s_overlayState.capture=r;
+    }
     else if(s_overlayState.page==3 && activate) {
         if(chooseDiscs(s_overlayGpuWindow,r+1) && requiredDisc==r+1) {
             selectedDisc=requiredDisc;s_overlayState.open=0;
@@ -628,7 +656,7 @@ static void processEvent(const SDL_Event* e) {
         if(e->key.repeat)return;
         if(s_overlayState.capture) {
             if(e->key.scancode!=SDL_SCANCODE_ESCAPE)
-                Psyz_SetKeyboardBinding_SDL3(s_overlayState.row,e->key.scancode);
+                Psyz_SetKeyboardBinding_SDL3(s_overlayState.capture-1,e->key.scancode);
             s_overlayState.capture=0;s_overlayState.dirty=1;return;
         }
         key=e->key.scancode;
