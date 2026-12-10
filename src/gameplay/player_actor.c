@@ -1,3 +1,5 @@
+#include "port/fixed_math.h"
+#include "port/field_controls.h"
 #include "gameplay/player_actor.h"
 
 #include <psyz.h>
@@ -6353,7 +6355,7 @@ static inline Task* _playerActorSpawnAttachment(Task* actorTask, s32 attachmentI
         return NULL;
     }
     // Keep the first update's draw flags and parent the anchor beneath its rig joint.
-    task->parent                      = actorTask;
+    taskSetParentReference(task, actorTask);
     attachmentCoord                   = task->extra.tmd->coords;
     attachmentCoord->parent           = parentCoord;
     attachmentCoord->param.clearFlags = false;
@@ -6426,7 +6428,7 @@ inline static Task* _playerActorSpawnEquippedWeapon(Task* parent, s32 characterI
         return NULL;
     }
     weaponModel                   = weaponTask->extra.tmd;
-    weaponTask->parent            = parent;
+    taskSetParentReference(weaponTask, parent);
     weaponCoord                   = weaponModel->coords;
     weaponCoord->parent           = parentCoord;
     weaponCoord->param.clearFlags = true;
@@ -6654,16 +6656,16 @@ static s32 _playerActorGetIdleHealthBand(void)
         PLAYER_ACTOR_IDLE_HEALTH_AT_MOST_QUARTER = 2,
     };
     const PlayerStatus* playerStatus;
-    s32                 shiftedMaxHp;
+    s32                 signedMaxHp;
     s32                 healthBand;
 
     playerStatus = &gPlayerStatus;
-    shiftedMaxHp = (u16)playerStatus->hpMax << 16;
-    if ((shiftedMaxHp >> 17) < playerStatus->hp) {
+    signedMaxHp = peSignExtend16(playerStatus->hpMax);
+    if (peShiftRightSigned32(signedMaxHp, 1) < playerStatus->hp) {
         healthBand = PLAYER_ACTOR_IDLE_HEALTH_ABOVE_HALF;
     } else {
         healthBand = PLAYER_ACTOR_IDLE_HEALTH_ABOVE_QUARTER;
-        if ((shiftedMaxHp >> 18) >= playerStatus->hp) {
+        if (peShiftRightSigned32(signedMaxHp, 2) >= playerStatus->hp) {
             healthBand = PLAYER_ACTOR_IDLE_HEALTH_AT_MOST_QUARTER;
         }
     }
@@ -6946,7 +6948,7 @@ Task* playerActorSpawnAttachment(Task* actorTask, s32 attachmentIndex, s32 rigIn
         return NULL;
     }
     // Attach beneath the rig joint; the first update keeps spawn-time draw flags.
-    task->parent                      = actorTask;
+    taskSetParentReference(task, actorTask);
     attachmentCoord                   = task->extra.tmd->coords;
     attachmentCoord->parent           = parentCoord;
     attachmentCoord->param.clearFlags = false;
@@ -6974,7 +6976,7 @@ Task* playerActorSpawnWeaponModel(Task* parentTask, s32 characterId, s32 weaponI
         return NULL;
     }
     weaponModel                   = task->extra.tmd;
-    task->parent                  = parentTask;
+    taskSetParentReference(task, parentTask);
     weaponCoord                   = weaponModel->coords;
     weaponCoord->parent           = parentCoord;
     weaponCoord->param.clearFlags = true;
@@ -7037,7 +7039,7 @@ Task* playerActorSpawnGrenadeProjectile(Task* actorTask, s32 actorVariant, s32 l
         return NULL;
     }
     projectileModel                 = task->extra.tmd;
-    task->parent                    = actorTask;
+    taskSetParentReference(task, actorTask);
     projectileModel->coords->parent = muzzleCoord;
     return task;
 }
@@ -7724,8 +7726,8 @@ s32 playerActorSetAnimationRate(Task* task, s32 unusedMessageId, s32 rate, s32 u
 /// counts overwrite entries 47 onward and return 0. The borrowed request and
 /// its list must remain valid through this call; the count is reread each
 /// iteration and must remain within the checked capacity. Copied clips remain
-/// borrowed for playback; a count past the list's end copies whatever follows
-/// it (`AnimationBankCopyRequest`). Receiver, message ID and second payload are
+/// borrowed for playback; the count must not exceed the list's length
+/// (`AnimationBankCopyRequest`). Receiver, message ID and second payload are
 /// unused.
 static s32 _animationCopyPlayerBankExtension(Task* unusedTask, s32 unusedMessageId, const AnimationBankCopyRequest* request, s32 unusedSecondArg)
 {
@@ -8450,6 +8452,8 @@ static void _playerActorTickNormal(Task* task)
     PlayerStatus*  status;
     TaskFuncTable8 states;
 
+    s16 fieldYaw;
+
     states = _gPlayerActorNormalStateHandlers;
     actor  = task->work;
     if (gPlayerStatus.statusFlags & PLAYER_STATUS_CONFUSION) {
@@ -8462,6 +8466,7 @@ static void _playerActorTickNormal(Task* task)
         actor->movementSign = 0;
         actor->turnSign     = 0;
     }
+    int fieldHeading = peFieldPrepareMovement(task, &fieldYaw);
     // Paralysis saves the interrupted state before disabling weapon contact.
     status = &gPlayerStatus;
     if (status->statusFlags & PLAYER_STATUS_PARALYSIS) {
@@ -8478,6 +8483,7 @@ static void _playerActorTickNormal(Task* task)
     playerActorCheckContactDamage(task);
     playerActorTickAnimationState(task);
     playerActorTickChildSlots(task);
+    if (fieldHeading) peFieldApplyFacing(task, fieldYaw);
     playerActorUpdateFacing(task);
     playerActorStepMovement(task);
     if (gPlayerStatus.hp <= 0) {

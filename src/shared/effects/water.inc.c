@@ -1,3 +1,6 @@
+#ifdef __psyz
+#include "port/backgrounds.h"
+#endif
 /* Part of the water effects library; see water_effects.h. */
 
 /// Prepares screen-row rays and the intersection dividend for a horizontal water plane.
@@ -464,6 +467,11 @@ void waterRefractionTask(Task* task)
                     leftX  = remainingSpanWidth + rightX;
                 }
             }
+#ifdef __psyz
+            if ((areaId == GAME_AREA_NEO_ARK_BRIDGE || areaId == GAME_AREA_NEO_ARK_PAVILION) &&
+                peBackgroundQueueSurfaceWater(&gGpuCurrentOt[otIndex],gDisplayState.drawBuffer,
+                                             rowY,sourceRow,leftX,rightX)) continue;
+#endif
             // Split each visible span at the two framebuffer texture pages.
             if (rightX > 0) {
                 strip++;
@@ -723,6 +731,10 @@ void waterDistortBandTask(Task* task)
             if (sourceRow < 0) {
                 sourceRow = -sourceRow;
             }
+#ifdef __psyz
+            if (areaId==GAME_AREA_NEO_ARK_SUBMARINE_TUNNEL && (location->view==2 || location->view==5 || location->view==8 || location->view==9))
+                peBackgroundQueueTunnelWater(&gGpuCurrentOt[otIndex],gDisplayState.drawBuffer,rowY,sourceRow);
+#endif
             // Split the row at the two framebuffer texture pages.
             if (xRight > 0) {
                 rightPageLeftX = xLeft < 0 ? 0 : xLeft;

@@ -1579,12 +1579,12 @@ static void _actor403100DrawArmShadow(Task* task, s16 startPartIndex, s16 endPar
     SVECTOR   corner1;
     SVECTOR   corner2;
     SVECTOR   corner3;
-    long      screen0;
-    long      screen1;
-    long      screen2;
-    long      screen3;
-    long      perspectiveScale;
-    long      projectionFlags;
+    s32       screen0;
+    s32       screen1;
+    s32       screen2;
+    s32       screen3;
+    s32       perspectiveScale;
+    s32       projectionFlags;
     s16       lastCornerZ;
     s16       segmentYaw;
     GfxCoord* endCoord;
@@ -3556,8 +3556,10 @@ static void _actor403100StepFight(Task* task)
                     _gActor403100Work->lowHealth = 0U;
                 }
             }
-            playerRootCoord                 = playerTask->extra.tmd->coords;
-            _gActor403100Work->playerRegion = _actor403100FindZoneId((s16)playerRootCoord->coord.t[0], (s16)playerRootCoord->coord.t[2], _gActor403100PlayerRegions);
+            if (playerTask != NULL) {   // the missing-player case above already set region 0
+                playerRootCoord                 = playerTask->extra.tmd->coords;
+                _gActor403100Work->playerRegion = _actor403100FindZoneId((s16)playerRootCoord->coord.t[0], (s16)playerRootCoord->coord.t[2], _gActor403100PlayerRegions);
+            }
             // Advance the held-player reaction before the selected combat behavior.
             _actor403100StepPlayerReaction();
             stateHandlers.funcs[(s16)_gActor403100Work->state](task);

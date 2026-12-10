@@ -102,8 +102,9 @@ pub const SAVE_POINT_LABELS: [&str; 17] = [
     "Motel Room 6",
 ];
 
-/// Run mode (`McSaveState::gameMode`).
-pub const GAME_MODE_LABELS: [&str; 4] = ["Replay", "Bounty", "Scavenger", "Nightmare"];
+/// Run mode (`McSaveState::gameMode`). Mode 0 is "Normal" before the first
+/// clear; `names::game_mode_label` takes the clear count into account.
+pub const GAME_MODE_LABELS: [&str; 4] = ["Normal/Replay", "Bounty", "Scavenger", "Nightmare"];
 
 /// One inventory row (`InventoryItemRow`), little-endian on card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -146,14 +147,20 @@ impl SaveImage {
     /// Wrap an existing image, validating its size.
     pub fn from_bytes(raw: Vec<u8>) -> Result<Self> {
         if raw.len() != SAVE_IMAGE_SIZE {
-            bail!("save image must be {} bytes, got {}", SAVE_IMAGE_SIZE, raw.len());
+            bail!(
+                "save image must be {} bytes, got {}",
+                SAVE_IMAGE_SIZE,
+                raw.len()
+            );
         }
         Ok(Self { raw })
     }
 
     /// A zeroed image with valid structure (no checksums yet).
     pub fn blank() -> Self {
-        Self { raw: vec![0; SAVE_IMAGE_SIZE] }
+        Self {
+            raw: vec![0; SAVE_IMAGE_SIZE],
+        }
     }
 
     // -- little-endian field helpers -------------------------------------------------
@@ -198,7 +205,7 @@ impl SaveImage {
         self.raw[OFF_CLEAR_COUNT] = (v.clamp(0, 99)) as u8;
     }
     pub fn game_mode(&self) -> u8 {
-        self.raw[OFF_GAME_MODE] as u8
+        self.raw[OFF_GAME_MODE]
     }
     pub fn set_game_mode(&mut self, v: u8) {
         self.raw[OFF_GAME_MODE] = v.min(3);
@@ -348,7 +355,7 @@ impl SaveImage {
         self.raw[OFF_MOVE_MODE] = run as u8;
     }
     pub fn button_layout(&self) -> u8 {
-        self.raw[OFF_BUTTON_LAYOUT] as u8
+        self.raw[OFF_BUTTON_LAYOUT]
     }
     pub fn set_button_layout(&mut self, v: u8) {
         self.raw[OFF_BUTTON_LAYOUT] = v.min(2);
@@ -360,7 +367,7 @@ impl SaveImage {
         self.raw[OFF_SOUND_MODE] = mono as u8;
     }
     pub fn music_volume(&self) -> u8 {
-        self.raw[OFF_MUSIC_VOLUME] as u8
+        self.raw[OFF_MUSIC_VOLUME]
     }
     pub fn set_music_volume(&mut self, v: u8) {
         self.raw[OFF_MUSIC_VOLUME] = v.min(3);
@@ -499,7 +506,14 @@ impl SaveImage {
         assert!(bit < COLLECTED_BIT_WORDS * 32);
         let off = OFF_COLLECTED_BITS + (bit / 32) * 4;
         let word = self.u32_at(off);
-        self.set_u32_at(off, if on { word | (1 << (bit % 32)) } else { word & !(1 << (bit % 32)) });
+        self.set_u32_at(
+            off,
+            if on {
+                word | (1 << (bit % 32))
+            } else {
+                word & !(1 << (bit % 32))
+            },
+        );
     }
     pub fn item_seen_bit(&self, item_id: usize) -> bool {
         assert!(item_id < ITEM_SEEN_BIT_WORDS * 32);
@@ -509,7 +523,14 @@ impl SaveImage {
         assert!(item_id < ITEM_SEEN_BIT_WORDS * 32);
         let off = OFF_ITEM_SEEN_BITS + (item_id / 32) * 4;
         let word = self.u32_at(off);
-        self.set_u32_at(off, if on { word | (1 << (item_id % 32)) } else { word & !(1 << (item_id % 32)) });
+        self.set_u32_at(
+            off,
+            if on {
+                word | (1 << (item_id % 32))
+            } else {
+                word & !(1 << (item_id % 32))
+            },
+        );
     }
 
     /// Mark every item id up to `max_id` (exclusive) as seen.
@@ -517,6 +538,125 @@ impl SaveImage {
         for id in 0..max_id.min(ITEM_SEEN_BIT_WORDS * 32) {
             self.set_item_seen_bit(id, true);
         }
+    }
+
+    // -- named inventory helpers -----------------------------------------------------
+
+    /// Row indices of the carried window (`carriedItems`), clipped to the table.
+    pub fn carried_row_indices(&self) -> std::ops::Range<usize> {
+        let r = self.carried_range();
+        let start = (r.first_row as usize).min(ITEM_ROW_COUNT);
+        let end = (start + r.row_count as usize).min(ITEM_ROW_COUNT);
+        start..end
+    }
+
+    /// Whether a key item (id 0x100..0x17F, or its bit index) is held.
+    ///
+    /// Key items are not rows: possession is the collection bit selected by the
+    /// id's low seven bits (`inventoryGetItemQuantity`, include/gameplay/items.h).
+    pub fn has_key_item(&self, id: u16) -> bool {
+        self.collected_bit((id & 0x7F) as usize)
+    }
+    /// Give or take a key item by setting or clearing its collection bit.
+    pub fn set_key_item(&mut self, id: u16, held: bool) {
+        self.set_collected_bit((id & 0x7F) as usize, held);
+    }
+
+    /// Ammunition loaded into carried weapons, which the row quantity includes
+    /// (`InventoryItemRow`, include/main/mc_types.h:26).
+    pub fn loaded_qty(&self, ammo_id: u8) -> u32 {
+        if !(0xA0..=0xBF).contains(&ammo_id) {
+            return 0;
+        }
+        let mut weapons = [false; WEAPON_LOAD_COUNT];
+        for i in self.carried_row_indices() {
+            let id = self.item_row(i).item_id;
+            if (0x80..=0x9F).contains(&id) {
+                weapons[(id - 0x80) as usize] = true;
+            }
+        }
+        let mut total = 0u32;
+        for (i, carried) in weapons.iter().enumerate() {
+            if *carried {
+                let load = self.weapon_load(i);
+                if load.primary_item_id == ammo_id {
+                    total += load.primary_qty as u32;
+                }
+                if load.secondary_item_id == ammo_id {
+                    total += load.secondary_qty as u32;
+                }
+            }
+        }
+        total
+    }
+
+    /// Add an item to the carried window, the way `inventoryGiveItem` does:
+    /// ammunition and supplies (0xA0..0xBF) join the first matching stack,
+    /// everything else takes one free row per unit with quantity one.
+    /// Returns the row touched last.
+    pub fn give_item(&mut self, item_id: u8, qty: u16) -> Result<usize> {
+        if item_id == 0 {
+            bail!("item id 0 is the empty-row marker");
+        }
+        // The game reads carried rows through its 0xC0-entry item table; key items are collection bits instead.
+        if item_id >= 0xC0 {
+            bail!("{item_id:#04x} is not a carried item (0x01..0xBF); key items are set with the key-item list");
+        }
+        let qty = qty.max(1);
+        let rows = self.carried_row_indices();
+        if rows.is_empty() {
+            bail!("the carried range is empty; set first-row/row-count first");
+        }
+        if (0xA0..=0xBF).contains(&item_id) {
+            if let Some(i) = rows.clone().find(|i| self.item_row(*i).item_id == item_id) {
+                let mut row = self.item_row(i);
+                row.qty = row.qty.saturating_add(qty);
+                self.set_item_row(i, row);
+                return Ok(i);
+            }
+            let i = self.free_carried_row()?;
+            self.set_item_row(
+                i,
+                ItemRow {
+                    item_id,
+                    attach_slot: 0,
+                    qty,
+                },
+            );
+            return Ok(i);
+        }
+        let mut last = None;
+        for _ in 0..qty {
+            let i = self.free_carried_row()?;
+            self.set_item_row(
+                i,
+                ItemRow {
+                    item_id,
+                    attach_slot: 0,
+                    qty: 1,
+                },
+            );
+            last = Some(i);
+        }
+        Ok(last.expect("qty >= 1"))
+    }
+
+    fn free_carried_row(&self) -> Result<usize> {
+        self.carried_row_indices()
+            .find(|i| self.item_row(*i).item_id == 0)
+            .ok_or_else(|| anyhow::anyhow!("no free row in the carried range"))
+    }
+
+    /// Remove every carried row holding `item_id`; returns how many rows were cleared.
+    pub fn remove_item(&mut self, item_id: u8) -> usize {
+        let mut cleared = 0;
+        for i in self.carried_row_indices() {
+            if item_id != 0 && self.item_row(i).item_id == item_id {
+                self.set_item_row(i, ItemRow::default());
+                cleared += 1;
+            }
+        }
+        cleared
     }
 }
 
@@ -607,66 +747,169 @@ impl SaveImage {
             interlaced: Some(self.interlaced()),
             cheat_mode: Some(self.cheat_mode()),
             actors_frozen: Some(self.actors_frozen()),
-            item_rows: Some((0..ITEM_ROW_COUNT).map(|i| {
-                let row = self.item_row(i);
-                if row.item_id == 0 { None } else { Some(row) }
-            }).collect()),
+            item_rows: Some(
+                (0..ITEM_ROW_COUNT)
+                    .map(|i| {
+                        let row = self.item_row(i);
+                        if row.item_id == 0 {
+                            None
+                        } else {
+                            Some(row)
+                        }
+                    })
+                    .collect(),
+            ),
             carried_range: Some(self.carried_range()),
-            weapon_loads: Some((0..WEAPON_LOAD_COUNT).map(|i| Some(self.weapon_load(i))).collect()),
-            weapon_use_counts: Some((0..WEAPON_USE_COUNT).map(|i| self.weapon_use_count(i)).collect()),
+            weapon_loads: Some(
+                (0..WEAPON_LOAD_COUNT)
+                    .map(|i| Some(self.weapon_load(i)))
+                    .collect(),
+            ),
+            weapon_use_counts: Some(
+                (0..WEAPON_USE_COUNT)
+                    .map(|i| self.weapon_use_count(i))
+                    .collect(),
+            ),
             pe_levels: Some((0..PE_LEVEL_COUNT).map(|i| self.pe_level(i)).collect()),
             pe_use_counts: Some((0..PE_USE_COUNT).map(|i| self.pe_use_count(i)).collect()),
-            item_level_bonus: Some((0..ITEM_LEVEL_BONUS_COUNT).map(|i| self.item_level_bonus(i)).collect()),
-            collected_bits: Some((0..COLLECTED_BIT_WORDS * 32).filter(|b| self.collected_bit(*b)).collect()),
-            item_seen_bits: Some((0..ITEM_SEEN_BIT_WORDS * 32).filter(|b| self.item_seen_bit(*b)).collect()),
+            item_level_bonus: Some(
+                (0..ITEM_LEVEL_BONUS_COUNT)
+                    .map(|i| self.item_level_bonus(i))
+                    .collect(),
+            ),
+            collected_bits: Some(
+                (0..COLLECTED_BIT_WORDS * 32)
+                    .filter(|b| self.collected_bit(*b))
+                    .collect(),
+            ),
+            item_seen_bits: Some(
+                (0..ITEM_SEEN_BIT_WORDS * 32)
+                    .filter(|b| self.item_seen_bit(*b))
+                    .collect(),
+            ),
         }
     }
 
     /// Apply a transfer snapshot onto this image. `None` fields are skipped,
     /// so partial snapshots edit only the fields they carry.
     pub fn apply_transfer(&mut self, t: &SaveTransfer) {
-        if let Some(v) = t.location { self.set_location(v); }
-        if let Some(v) = t.play_time_minutes { self.set_play_time_minutes(v); }
-        if let Some(v) = t.clear_count { self.set_clear_count(v); }
-        if let Some(v) = t.game_mode { self.set_game_mode(v); }
-        if let Some(v) = t.visit_flags { self.set_visit_flags(v); }
-        if let Some(v) = t.save_number { self.set_save_number(v); }
-        if let Some(v) = t.save_point { self.set_save_point(v); }
-        if let Some(v) = t.companion_type { self.set_companion_type(v); }
-        if let Some(v) = t.companion_variant { self.set_companion_variant(v); }
-        if let Some(v) = t.companion_hp { self.set_companion_hp(v); }
-        if let Some(v) = t.companion_hp_max { self.set_companion_hp_max(v); }
-        if let Some(v) = t.player_exp { self.set_player_exp(v); }
-        if let Some(v) = t.player_bp { self.set_player_bp(v); }
-        if let Some(v) = t.max_exp { self.set_max_exp(v); }
-        if let Some(v) = t.max_bp { self.set_max_bp(v); }
-        if let Some(v) = t.hp_bonus { self.set_hp_bonus(v); }
-        if let Some(v) = t.mp_bonus { self.set_mp_bonus(v); }
-        if let Some(v) = t.character_id { self.set_character_id(v); }
-        if let Some(v) = t.battles_won { self.set_battles_won(v); }
-        if let Some(v) = t.battles_escaped { self.set_battles_escaped(v); }
-        if let Some(v) = t.save_count { self.set_save_count(v); }
-        if let Some(v) = t.replay_rank { self.set_replay_rank(v); }
-        if let Some(v) = t.shop_tiers { self.set_shop_tiers(v); }
-        if let Some(v) = t.shop_stock { self.set_shop_stock(v); }
-        if let Some(v) = t.vibration_off { self.set_vibration_off(v); }
-        if let Some(v) = t.run_default { self.set_run_default(v); }
-        if let Some(v) = t.button_layout { self.set_button_layout(v); }
-        if let Some(v) = t.mono_sound { self.set_mono_sound(v); }
-        if let Some(v) = t.music_volume { self.set_music_volume(v); }
-        if let Some(v) = t.cursor_reset { self.set_cursor_reset(v); }
-        if let Some(v) = t.interlaced { self.set_interlaced(v); }
-        if let Some(v) = t.cheat_mode { self.set_cheat_mode(v); }
-        if let Some(v) = t.actors_frozen { self.set_actors_frozen(v); }
+        if let Some(v) = t.location {
+            self.set_location(v);
+        }
+        if let Some(v) = t.play_time_minutes {
+            self.set_play_time_minutes(v);
+        }
+        if let Some(v) = t.clear_count {
+            self.set_clear_count(v);
+        }
+        if let Some(v) = t.game_mode {
+            self.set_game_mode(v);
+        }
+        if let Some(v) = t.visit_flags {
+            self.set_visit_flags(v);
+        }
+        if let Some(v) = t.save_number {
+            self.set_save_number(v);
+        }
+        if let Some(v) = t.save_point {
+            self.set_save_point(v);
+        }
+        if let Some(v) = t.companion_type {
+            self.set_companion_type(v);
+        }
+        if let Some(v) = t.companion_variant {
+            self.set_companion_variant(v);
+        }
+        if let Some(v) = t.companion_hp {
+            self.set_companion_hp(v);
+        }
+        if let Some(v) = t.companion_hp_max {
+            self.set_companion_hp_max(v);
+        }
+        if let Some(v) = t.player_exp {
+            self.set_player_exp(v);
+        }
+        if let Some(v) = t.player_bp {
+            self.set_player_bp(v);
+        }
+        if let Some(v) = t.max_exp {
+            self.set_max_exp(v);
+        }
+        if let Some(v) = t.max_bp {
+            self.set_max_bp(v);
+        }
+        if let Some(v) = t.hp_bonus {
+            self.set_hp_bonus(v);
+        }
+        if let Some(v) = t.mp_bonus {
+            self.set_mp_bonus(v);
+        }
+        if let Some(v) = t.character_id {
+            self.set_character_id(v);
+        }
+        if let Some(v) = t.battles_won {
+            self.set_battles_won(v);
+        }
+        if let Some(v) = t.battles_escaped {
+            self.set_battles_escaped(v);
+        }
+        if let Some(v) = t.save_count {
+            self.set_save_count(v);
+        }
+        if let Some(v) = t.replay_rank {
+            self.set_replay_rank(v);
+        }
+        if let Some(v) = t.shop_tiers {
+            self.set_shop_tiers(v);
+        }
+        if let Some(v) = t.shop_stock {
+            self.set_shop_stock(v);
+        }
+        if let Some(v) = t.vibration_off {
+            self.set_vibration_off(v);
+        }
+        if let Some(v) = t.run_default {
+            self.set_run_default(v);
+        }
+        if let Some(v) = t.button_layout {
+            self.set_button_layout(v);
+        }
+        if let Some(v) = t.mono_sound {
+            self.set_mono_sound(v);
+        }
+        if let Some(v) = t.music_volume {
+            self.set_music_volume(v);
+        }
+        if let Some(v) = t.cursor_reset {
+            self.set_cursor_reset(v);
+        }
+        if let Some(v) = t.interlaced {
+            self.set_interlaced(v);
+        }
+        if let Some(v) = t.cheat_mode {
+            self.set_cheat_mode(v);
+        }
+        if let Some(v) = t.actors_frozen {
+            self.set_actors_frozen(v);
+        }
         if let Some(rows) = &t.item_rows {
             for (i, row) in rows.iter().enumerate().take(ITEM_ROW_COUNT) {
                 match row {
                     Some(row) => self.set_item_row(i, *row),
-                    None => self.set_item_row(i, ItemRow { item_id: 0, attach_slot: 0, qty: 0 }),
+                    None => self.set_item_row(
+                        i,
+                        ItemRow {
+                            item_id: 0,
+                            attach_slot: 0,
+                            qty: 0,
+                        },
+                    ),
                 }
             }
         }
-        if let Some(r) = t.carried_range { self.set_carried_range(r); }
+        if let Some(r) = t.carried_range {
+            self.set_carried_range(r);
+        }
         if let Some(loads) = &t.weapon_loads {
             for (i, load) in loads.iter().enumerate().take(WEAPON_LOAD_COUNT) {
                 if let Some(load) = load {
@@ -718,8 +961,22 @@ mod tests {
     #[test]
     fn item_rows_roundtrip() {
         let mut save = SaveImage::blank();
-        save.set_item_row(3, ItemRow { item_id: 0x85, attach_slot: -1, qty: 7 });
-        assert_eq!(save.item_row(3), ItemRow { item_id: 0x85, attach_slot: -1, qty: 7 });
+        save.set_item_row(
+            3,
+            ItemRow {
+                item_id: 0x85,
+                attach_slot: -1,
+                qty: 7,
+            },
+        );
+        assert_eq!(
+            save.item_row(3),
+            ItemRow {
+                item_id: 0x85,
+                attach_slot: -1,
+                qty: 7
+            }
+        );
         save.set_item_row(300.min(ITEM_ROW_COUNT - 1), ItemRow::default());
     }
 
@@ -735,6 +992,81 @@ mod tests {
         other.apply_transfer(&serde_json::from_str(&json).unwrap());
         assert_eq!(other.player_exp(), 1234);
         assert_eq!(other.raw[0x30], 0); // unmodeled bytes are untouched by import
+    }
+
+    fn with_carried_range(first: u8, count: u8) -> SaveImage {
+        let mut save = SaveImage::blank();
+        save.set_carried_range(CarriedRange {
+            first_row: first,
+            row_count: count,
+            table_id: 0,
+            field_3: 0,
+        });
+        save
+    }
+
+    #[test]
+    fn give_item_stacks_ammo_and_spreads_rows() {
+        let mut save = with_carried_range(0, 4);
+        let row = save.give_item(0xA0, 50).unwrap();
+        assert_eq!(
+            save.give_item(0xA0, 25).unwrap(),
+            row,
+            "ammo shares one stack"
+        );
+        assert_eq!(save.item_row(row).qty, 75);
+        save.give_item(0x01, 2).unwrap(); // two Recovery1 rows
+        assert_eq!(
+            (0..4).filter(|i| save.item_row(*i).item_id == 0x01).count(),
+            2
+        );
+        save.give_item(0x81, 1).unwrap();
+        assert!(save.give_item(0x82, 1).is_err(), "window is full");
+        assert_eq!(save.remove_item(0x01), 2);
+        assert!(save.give_item(0x82, 1).is_ok());
+        assert!(
+            save.give_item(0xC0, 1).is_err(),
+            "key-item ids are not carried items"
+        );
+        // Rows outside the window are untouched.
+        assert_eq!(save.item_row(4), ItemRow::default());
+    }
+
+    #[test]
+    fn loaded_qty_counts_carried_weapons_only() {
+        let mut save = with_carried_range(0, 4);
+        save.give_item(0x81, 1).unwrap(); // M93R
+        save.give_item(0xA0, 100).unwrap();
+        save.set_weapon_load(
+            1,
+            WeaponLoad {
+                primary_item_id: 0xA0,
+                primary_qty: 20,
+                secondary_item_id: 0xFF,
+                ..Default::default()
+            },
+        );
+        // A load on a weapon that is not carried does not count.
+        save.set_weapon_load(
+            3,
+            WeaponLoad {
+                primary_item_id: 0xA0,
+                primary_qty: 7,
+                ..Default::default()
+            },
+        );
+        assert_eq!(save.loaded_qty(0xA0), 20);
+        assert_eq!(save.loaded_qty(0x01), 0);
+    }
+
+    #[test]
+    fn key_items_are_collection_bits() {
+        let mut save = SaveImage::blank();
+        save.set_key_item(0x106, true); // MIST Badge
+        assert!(save.has_key_item(0x106));
+        assert_eq!(save.raw[OFF_COLLECTED_BITS], 0x40);
+        save.set_key_item(0x106, false);
+        assert!(!save.has_key_item(0x106));
     }
 
     #[test]

@@ -3,11 +3,6 @@
 #include "port/host_ui.h"
 #include <stdio.h>
 #include <stdlib.h>
-#ifndef _WIN32
-#include <signal.h>
-#include <execinfo.h>
-#include <unistd.h>
-#endif
 #include <psyz.h>
 #include <psyz/cd.h>
 #include <psyz/video.h>
@@ -15,50 +10,55 @@
 #include <libetc.h>
 #include "gamemain.h"
 
-/* Crash report: where it faulted and the call chain (also the link register, since a call through a
- * NULL function pointer leaves no frame of its own). */
+#include "port/crash_report.h"
+#include "port/pad_trace.h"
+#include "main/gamemain.h"
+#include "main/mc.h"
+#include "main/display.h"
+
+#ifndef PE2_VERSION
+#define PE2_VERSION "unknown"
+#endif
+
+/* Crash report (src/port/crash_report.c): the game state it records. The task callback is the last one the task
+ * walk dispatched, since a call through a NULL function pointer leaves no frame of its own. */
 extern void* gHostCurrentTaskCallback;
-#ifndef _WIN32
-static void crashHandler(int sig, siginfo_t* info, void* ctx)
+extern int pePadTickCount;
+static void installCrashReporter(void)
 {
-    void* frames[32];
-    int count;
-#if defined(__APPLE__) && defined(__arm64__)
-    ucontext_t* uc = ctx;
-    fprintf(stderr, "\nCRASH signal %d addr=%p pc=%p lr=%p\n", sig, info->si_addr,
-            (void*)uc->uc_mcontext->__ss.__pc, (void*)uc->uc_mcontext->__ss.__lr);
-    frames[0] = (void*)uc->uc_mcontext->__ss.__lr;
-    fprintf(stderr, "last task callback:\n");
-    {
-        void* cb[1] = { gHostCurrentTaskCallback };
-        backtrace_symbols_fd(cb, 1, 2);
-    }
-    count = backtrace(frames + 1, 30) + 1;
-#else
-    (void)ctx;
-    fprintf(stderr, "\nCRASH signal %d addr=%p\n", sig, info->si_addr);
-    count = backtrace(frames, 32);
-#endif
-    backtrace_symbols_fd(frames, count, 2);
-    _exit(128 + sig);
+    peCrashInstall(PE2_VERSION);
+    GameLocationKey* location = &gMcSaveData[MEMORY_CARD_SAVE_LIVE].state.location;
+    peCrashWatch("stage", &location->stage, 1, PE_CRASH_WATCH_UNSIGNED);
+    peCrashWatch("area", &location->area, 1, PE_CRASH_WATCH_UNSIGNED);
+    peCrashWatch("view", &location->view, 1, PE_CRASH_WATCH_UNSIGNED);
+    peCrashWatch("room state", &location->roomState, 1, PE_CRASH_WATCH_UNSIGNED);
+    peCrashWatch("warp", &location->warp, 1, PE_CRASH_WATCH_UNSIGNED);
+    peCrashWatch("variant", &location->variant, 1, PE_CRASH_WATCH_UNSIGNED);
+    peCrashWatch("disc (0 unknown)", &gGameMainPersistentState.discNumber, 1, PE_CRASH_WATCH_UNSIGNED);
+    peCrashWatch("pad tick", &pePadTickCount, sizeof pePadTickCount, PE_CRASH_WATCH_SIGNED);
+    peCrashWatch("game frame", &gDisplayState.frameCount, sizeof gDisplayState.frameCount, PE_CRASH_WATCH_SIGNED);
+    peCrashWatch("vsync count", &gDisplayState.vsyncCount, sizeof gDisplayState.vsyncCount, PE_CRASH_WATCH_SIGNED);
+    peCrashWatch("last task callback", &gHostCurrentTaskCallback, sizeof(void*), PE_CRASH_WATCH_CODE);
 }
-#endif
 
 /* Port entry. Disc mounting goes here once the runtime loader exists; then the
  * original start-up path runs on the host stack (no SetSp). */
 int main(int argc, char** argv) {
-#ifndef _WIN32
-    struct sigaction sa = { .sa_sigaction = crashHandler, .sa_flags = SA_SIGINFO };
-    sigaction(SIGSEGV, &sa, NULL);
-    sigaction(SIGBUS, &sa, NULL);
-#endif
+    /* Input traces replay only on emulated time: set before PsyZ/SDL read their clocks. */
+    int clocks = pePadTraceDefaultClocks();
+    /* Reports go to standard error until peHostStartup knows the preferences folder. */
+    installCrashReporter();
     /* Disc image: first argument, or PE2_DISC. Game data is read from it at run time. */
     const char* disc = NULL;
     int startup = peHostStartup(argc, argv, &disc);
     if (startup <= 0) return startup < 0 ? 2 : 0;
+    if (clocks)
+        fprintf(stderr, "[pad] input trace: deterministic clocks (%s%s%s); set PSYZ_AUDIO_CLOCK/PSYZ_RASTER_CLOCK=host to opt out\n",
+                clocks & PE_PAD_CLOCK_AUDIO ? "PSYZ_AUDIO_CLOCK=video" : "", clocks == (PE_PAD_CLOCK_AUDIO | PE_PAD_CLOCK_RASTER) ? ", " : "",
+                clocks & PE_PAD_CLOCK_RASTER ? "PSYZ_RASTER_CLOCK=virtual" : "");
     if (Psyz_CdSetDiskPath(disc) != 0) {
-        fprintf(stderr, "Cannot open the disc image \"%s\". Check that the file exists and that it is a CUE sheet or BIN image\n"
-                        "of the North American Parasite Eve II (disc 1). Run with --host-menu to choose a different image.\n", disc);
+        peHostReportError("Cannot mount the disc image \"%s\". Check that the file exists and that it is a CUE sheet or BIN "
+                          "image of the North American Parasite Eve II (disc 1). Choose another image with --host-menu.", disc);
         return 2;
     }
     Psyz_SetTitle("Parasite Eve II");
@@ -67,21 +67,35 @@ int main(int argc, char** argv) {
         extern int peAssetsDump(const char*);
         struct PeDisc* assets = peDiscOpen(disc);
         if (!assets) {
-            fprintf(stderr, "Cannot read the game files from \"%s\". It is not a North American Parasite Eve II disc image,\n"
-                            "or the image is damaged (other regions and re-encoded images are not supported).\n", disc);
+            peHostReportError("Cannot read the game files from \"%s\": %s.", disc, peDiscError());
             return 2;
         }
-        fprintf(stderr, "[assets] %d arrays loaded from the disc\n", peAssetsLoad(assets));
+        int loaded = peAssetsLoad(assets);
+        if (loaded <= 0) {
+            peHostReportError("Cannot load the game tables from \"%s\"; the image may be damaged.", disc);
+            peDiscClose(assets);
+            return 2;
+        }
+        fprintf(stderr, "[assets] %d arrays loaded from the disc\n", loaded);
         if (getenv("PE2_DISC2_ASSETS")) { /* development: load disc 2's arrays now, to compare the dump */
             struct PeDisc* second = peDiscOpen(getenv("PE2_DISC2_ASSETS"));
             if (second) { fprintf(stderr, "[assets] %d arrays loaded from disc 2\n", peAssetsLoad(second)); peDiscClose(second); }
         }
         if (getenv("PE2_DUMP_ASSETS")) peAssetsDump(getenv("PE2_DUMP_ASSETS"));
         peDiscClose(assets);
+        if (getenv("PE2_LOCATION_AUDIT")) { /* development: check every warp trigger against the warp tables, then exit */
+            extern int peLocationAuditTriggers(void);
+            return peLocationAuditTriggers() ? 1 : 0;
+        }
     }
     if (getenv("PE2_DEBUG_PORT")) { /* development: PsyZ HTTP debug server on 127.0.0.1 (/screenshot, /vram, /input) */
         extern int Psyz_DebugServer(int);
-        fprintf(stderr, "[debug] server on port %d\n", Psyz_DebugServer(atoi(getenv("PE2_DEBUG_PORT"))));
+        int debugPort = atoi(getenv("PE2_DEBUG_PORT"));
+        if (debugPort <= 0 || debugPort > 65535) {
+            fprintf(stderr, "[debug] ignoring invalid PE2_DEBUG_PORT: %s\n", getenv("PE2_DEBUG_PORT"));
+        } else {
+            fprintf(stderr, "[debug] server on port %d\n", Psyz_DebugServer(debugPort));
+        }
     }
     ResetGraph(0);
     gameMainRun();

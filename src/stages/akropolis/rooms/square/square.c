@@ -12,6 +12,10 @@
 #include <libgte.h>
 #include <libgs.h>
 
+#ifdef __psyz
+#include "port/background_foreground.h"
+#include <psyz/video.h>
+#endif
 #include "common.h"
 #include "gte.h"
 
@@ -522,6 +526,13 @@ static void _akropolisSquareScrollingBackdropTask(Task* task)
 
     // Draw even on the final tick; prepend each texture page before its sprite.
     screenX = _gAkropolisSquareBackdropScrollX;
+#ifdef __psyz
+    /* At 16:9 the viewport extends 54 native pixels beyond either side.
+     * Keep both endpoints inside the 640-pixel panorama. */
+    if (Psyz_VideoGetWidescreen()) {
+        screenX = -54 - ((-screenX * 212 + 160) / 320);
+    }
+#endif
     for (stripIndex = 0; stripIndex < STRIP_COUNT; stripIndex++) {
         texturePageX   = AKROPOLIS_SQUARE_PANORAMA_VRAM_X + stripIndex * PAGE_COLUMNS;
         sprite         = gGpuPrimCursor;
@@ -540,6 +551,9 @@ static void _akropolisSquareScrollingBackdropTask(Task* task)
             sprite->h = DISPLAY_SCREEN_HEIGHT;
         }
         sprite->clut = GetClut(0, AKROPOLIS_SQUARE_PANORAMA_CLUT_Y);
+#ifdef __psyz
+        peForegroundRegisterStrip(gGpuCurrentOt,sprite,stripIndex);
+#endif
         addPrim(&gGpuCurrentOt[ORDERING_DEPTH], sprite);
 
         drawMode       = gGpuPrimCursor;

@@ -46,7 +46,7 @@ extern u8 gHostScratchpad[0x400];
 /// bounds. Bit-fields and paths through stored pointers are not supported.
 /// Constant subscripts give a layout constant usable in `STATIC_ASSERT`; each
 /// nonconstant subscript is evaluated once. The member's storage is not read.
-#define OFFSET_OF(type, member) ((size_t)&(((type*)0)->member))
+#define OFFSET_OF(type, member) __builtin_offsetof(type, member)
 
 /// Recovers a containing aggregate's `type*` from its embedded `member` address.
 ///
@@ -74,6 +74,8 @@ extern u8 gHostScratchpad[0x400];
  * pointers, so they cannot hold for structures that contain one; they are disabled in the
  * port. Disc records get their own, host-independent assertions as the data loader lands. */
 #ifdef __psyz
+/* psyz/assert.h may define STATIC_ASSERT first; this definition wins, as it always has. */
+#undef STATIC_ASSERT
 #define STATIC_ASSERT(cond, msg) typedef char static_assertion_##msg[1]
 #ifdef PE_SIZE_AUDIT
 #define STATIC_ASSERT_SIZEOF(type, size) typedef char static_assertion_sizeof_##type[(sizeof(type) == (size)) ? 1 : -1]

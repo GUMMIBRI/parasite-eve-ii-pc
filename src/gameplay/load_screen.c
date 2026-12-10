@@ -1,4 +1,7 @@
 #include "loading.h"
+#ifdef __psyz
+#include <stdlib.h>
+#endif
 
 #include <psyz.h>
 #include <libgte.h>
@@ -39,6 +42,11 @@
 #include "main/loadui.h"
 #include "main/mc.h"
 #include "main/mem.h"
+#ifdef __psyz
+#include "port/location_check.h"
+#include "port/backgrounds.h"
+#include <stdio.h>
+#endif
 #include "main/pad.h"
 #include "main/session.h"
 #include "main/sound.h"
@@ -239,10 +247,22 @@ void areaStartRoomRuntime(s32 skipViewGate)
         gameSetTaskSlot(taskSpawn(VIEW_TRANSITION_GATE_TASK_BANK, VIEW_TRANSITION_GATE_TASK_TYPE, 0, 0), GAME_TASK_SLOT_VIEW_GATE);
     }
     gameSetTaskSlot(taskSpawn(LOADING_ROOM_RESOURCES_TASK_BANK, LOADING_ROOM_RESOURCES_TASK_TYPE, 0, 0), 2);
+#ifdef __psyz
+    u8 requestedSurveyView=location->view;
+#endif
     // The destination endpoint supplies actor placements and the default view.
     stage     = location->stage;
     warpId    = location->warp;
 #ifdef __psyz
+    {   // Diagnostic only: the reads below are unchecked, as in the original. Name a location outside the
+        // tables (never produced by the game's own triggers or scripts) before it is used.
+        PeLocationReport report;
+        char             reason[256];
+        if (peLocationCheck(peLocationGameTables(), stage, location->area, location->roomState, warpId, &report) > PE_LOCATION_DEBUG_ROOM) {
+            peLocationDescribe(&report, stage, location->area, location->roomState, warpId, reason, sizeof(reason));
+            fprintf(stderr, "[location] room start at an invalid location: %s\n", reason);
+        }
+    }
     // Rooms the game never warps into (e.g. MIST_R21) have no entry rows.
     if ((stage == 1 && location->area > 20) || gDirectionAreaWarpEntriesByStage[stage - 1][location->area - 1] == NULL) {
         memset(&warpEntry, 0, sizeof(warpEntry));
@@ -256,6 +276,13 @@ void areaStartRoomRuntime(s32 skipViewGate)
             gMcSaveData[MEMORY_CARD_SAVE_LIVE].state.location.view = gGameSession->location.view = warpEntry.initialView;
         }
     }
+#ifdef __psyz
+    /* Explicit static-camera survey only: retain the requested camera instead
+     * of the arrival warp's natural view. This does not prove traversability. */
+    const char* keepView=getenv("PE2_SURVEY_KEEP_VIEW");
+    if(keepView && keepView[0]=='1' && keepView[1]==0 && requestedSurveyView)
+        gMcSaveData[MEMORY_CARD_SAVE_LIVE].state.location.view=location->view=requestedSurveyView;
+#endif
     gPlayerActorTasks[PLAYER_ACTOR_TASK_PLAYER]    = NULL;
     gPlayerActorTasks[PLAYER_ACTOR_TASK_COMPANION] = NULL;
     if (gDisplayState.control.flags.pendingPlayerPos == true) {
@@ -286,7 +313,13 @@ void areaStartRoomRuntime(s32 skipViewGate)
     gameSetTaskSlot(taskSpawn(ROOM_EFFECT_TASK_BANK, ROOM_EFFECT_TASK_TYPE, 0, 0), GAME_TASK_SLOT_ROOM_EFFECT);
     taskSpawn(CAP_CONTROL_TASK_BANK, CAP_CONTROL_TASK_TYPE, 0, 0);
     taskSpawn(OBJECT_TASK_ROOM_TASK_BANK, OBJECT_TASK_ROOM_TASK_TYPE, 0, 0);
-    if ((gMcSaveData[MEMORY_CARD_SAVE_LIVE].state.demoScene != DISPLAY_DEMO_NONE) && (gMcSaveData[MEMORY_CARD_SAVE_LIVE].state.demoScene != AREA_ROOM_DEMO_NO_START_TASK)) {
+    // The scene number names a task bank. It comes back from the memory card: a negative value would make taskSpawn
+    // take the selector for a descriptor pointer (taskSpawn rejects banks past the table).
+    if ((gMcSaveData[MEMORY_CARD_SAVE_LIVE].state.demoScene != DISPLAY_DEMO_NONE) && (gMcSaveData[MEMORY_CARD_SAVE_LIVE].state.demoScene != AREA_ROOM_DEMO_NO_START_TASK)
+#ifdef __psyz
+        && gMcSaveData[MEMORY_CARD_SAVE_LIVE].state.demoScene > 0
+#endif
+    ) {
         taskSpawn((s32)gMcSaveData[MEMORY_CARD_SAVE_LIVE].state.demoScene, AREA_ROOM_DEMO_START_TASK_TYPE, 0, 0);
     }
     areaSpawnRoomObjects(location);
@@ -354,6 +387,10 @@ void gameFlowRebuildSessionTask(Task* task)
             &gDisplayState.dispEnv[displayState->drawBuffer ^ 1].disp,
             displayState->dispEnv[displayState->drawBuffer].disp.x,
             displayState->dispEnv[displayState->drawBuffer].disp.y);
+#ifdef __psyz
+        peBackgroundCopyDoorCoverage(displayState->dispEnv[displayState->drawBuffer ^ 1].disp.y,
+                                    displayState->dispEnv[displayState->drawBuffer].disp.y);
+#endif
         displayState->control.flags.imageSource = DISPLAY_IMAGE_NONE;
         displayConfigureFramebuffers(DISPLAY_SETUP_DEFAULT | DISPLAY_SETUP_NO_CLEAR | DISPLAY_SETUP_KEEP_VIEW);
     }
@@ -377,10 +414,10 @@ void gameFlowRebuildSessionTask(Task* task)
 static inline void _loadingDrawFadeOverlay(TILE* fadeTile, DR_TPAGE* blendCommand, const DisplayState* displayState, s32 darkness)
 {
     enum {
-        LOADING_FADE_TILE_WORDS           = sizeof(TILE) / sizeof(u32) - 1,
+        LOADING_FADE_TILE_WORDS           = 3,
         LOADING_FADE_TILE_SEMITRANSPARENT = 0x62,
         LOADING_FADE_FOREGROUND_TAG       = -16,
-        LOADING_FADE_TPAGE_WORDS          = sizeof(DR_TPAGE) / sizeof(u32) - 1,
+        LOADING_FADE_TPAGE_WORDS          = 1,
         LOADING_FADE_TPAGE_OPCODE         = 0xE1000000,
         LOADING_FADE_DRAW_TO_DISPLAY      = 0x200,
     };

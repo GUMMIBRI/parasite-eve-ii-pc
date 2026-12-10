@@ -1,5 +1,7 @@
 #include "mc.h"
 #include "port/asset_bind.h"
+#include "port/location_check.h"
+#include "main/session.h"
 
 #include <psyz.h>
 #include <romio.h>
@@ -8,6 +10,7 @@
 #define MemCardGetDirentry peMemoryCardGetDirentry
 #endif
 #include <memory.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <strings.h>
 
@@ -799,6 +802,14 @@ UiList                   gMcLoadFileList             = { _gMcLoadFileRowCallback
 static UiListRowCallback _gMcSaveFileRowCallbacks[1] = { mcMenuDrawSaveFileRow };
 UiList                   gMcSaveFileList             = { _gMcSaveFileRowCallbacks, MEMORY_CARD_DIRECTORY_CAPACITY, MEMORY_CARD_DIRECTORY_CAPACITY, 0, USER_INTERFACE_LIST_PREVIEW_ROW_HEIGHT };
 
+#ifdef __psyz
+/// A save point the label table does not have (a damaged or edited preview) is shown as the first one.
+#define MEMORY_CARD_PREVIEW_SAVE_POINT_INDEX(savePoint) \
+    ((u8)(savePoint) < MEMORY_CARD_SAVE_POINT_PREVIEW_LABEL_COUNT ? (s8)(savePoint) : 0)
+#else
+#define MEMORY_CARD_PREVIEW_SAVE_POINT_INDEX(savePoint) ((s8)(savePoint))
+#endif
+
 /// Preview labels indexed unchecked by gameMode 0..3: Replay, Bounty, Scavenger, Nightmare.
 ///
 /// Displayed only for a completed run whose save point is not Opening.
@@ -960,13 +971,26 @@ static void _mcSeedNewGameRecords(void)
     {   // Development: PE2_START_LOCATION=stage,area,view,roomState,warp,variant starts a new game elsewhere.
         const char* spec = getenv("PE2_START_LOCATION");
         unsigned    v[6];
-        if (spec && sscanf(spec, "%u,%u,%u,%u,%u,%u", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]) == 6) {
+        if (spec && sscanf(spec, "%u,%u,%u,%u,%u,%u", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]) != 6) {
+            fprintf(stderr, "[location] PE2_START_LOCATION=%s ignored: expected stage,area,view,roomState,warp,variant\n", spec);
+        } else if (spec && !peLocationAcceptDev("PE2_START_LOCATION", v[0], v[1], v[3], v[4])) {
+            // Room start indexes the warp and room tables without bounds checks.
+            fprintf(stderr, "[location] PE2_START_LOCATION=%s ignored: the new game starts at the default location\n", spec);
+        } else if (spec) {
             openingSave->state.location.stage     = (u8)v[0];
             openingSave->state.location.area      = (u8)v[1];
             openingSave->state.location.view      = (u8)v[2];
             openingSave->state.location.roomState = (u8)v[3];
             openingSave->state.location.warp      = (u8)v[4];
             openingSave->state.location.variant   = (u8)v[5];
+            /* Static captures of the cavern after its intro use its second
+             * placement set. The new-game path normally discards the saved
+             * variant when it synchronizes the area's placement records. */
+            if (getenv("PE2_SURVEY_TARGET") && v[0] == GAME_STAGE_MINE_SHELTER &&
+                v[1] == GAME_AREA_MINE_CAVERN && v[3] == 2 && v[5] == 2) {
+                gGameSession->applySaveVariant = 1;
+                gameFlagSetNibble(GAME_FLAG_MINE_CAVERN_INTRO_SEEN, 1);
+            }
         }
     }
 #endif
@@ -2859,18 +2883,22 @@ void mcDrawFilePreview(UiObject* panelObject, const McWork* work, s32 directoryI
             textDrawString(&detailRequest, textItoaUnsigned(numberScratch.text, preview->clearCount));
             if ((s8)preview->savePoint != MEMORY_CARD_SAVE_POINT_OPENING) {
                 MEMORY_CARD_INIT_PREVIEW_TEXT_REQUEST(statRequest, panelObject->panel.contentOriginX.unsignedValue + x, panelObject->panel.contentOriginY.unsignedValue + 8 + y, panelObject->panel.otIndex.signedValue + 1, MEMORY_CARD_PREVIEW_LABEL_RGB, TEXT_GLYPH_TABLE_SMALL, TEXT_ALIGNMENT_RIGHT, TEXT_DRAW_OUTLINED);
-                textDrawString(&statRequest, _gMcPreviewModeLabels[preview->gameMode]);
+#ifdef __psyz
+                // The preview comes from the card: name only modes the table has.
+                if ((u32)preview->gameMode < ARRAY_SIZE(_gMcPreviewModeLabels))
+#endif
+                    textDrawString(&statRequest, _gMcPreviewModeLabels[preview->gameMode]);
             }
         }
         x = originX + panelObject->panel.contentLeft.signedValue + 4;
         y = originY + panelObject->panel.contentTop.signedValue + 0x11;
-        textDrawUiLine(panelObject, x, y, gMcSavePointPreviewLabels[(s8)preview->savePoint], textColorRgb, TEXT_DRAW_OUTLINED, TEXT_ALIGNMENT_LEFT);
+        textDrawUiLine(panelObject, x, y, gMcSavePointPreviewLabels[MEMORY_CARD_PREVIEW_SAVE_POINT_INDEX(preview->savePoint)], textColorRgb, TEXT_DRAW_OUTLINED, TEXT_ALIGNMENT_LEFT);
         // Reuse the CLEAR request storage for the parenthesized save number.
         saveLabelScratch.text[0] = 0;
         textAppendString(saveLabelScratch.text, gMcPreviewSaveNumberPrefix);
         textAppendString(saveLabelScratch.text, textItoaSigned(numberScratch.text, preview->saveNumber));
         textAppendString(saveLabelScratch.text, (const u8*)_gMcTextCloseParen);
-        MEMORY_CARD_INIT_PREVIEW_TEXT_REQUEST(detailRequest, panelObject->panel.contentOriginX.unsignedValue + (x + textMeasureLineWidth(gMcSavePointPreviewLabels[(s8)preview->savePoint])), panelObject->panel.contentOriginY.unsignedValue + (y - 3), panelObject->panel.otIndex.signedValue + 1, textColorRgb, TEXT_GLYPH_TABLE_LARGE, TEXT_ALIGNMENT_LEFT, TEXT_DRAW_OUTLINED);
+        MEMORY_CARD_INIT_PREVIEW_TEXT_REQUEST(detailRequest, panelObject->panel.contentOriginX.unsignedValue + (x + textMeasureLineWidth(gMcSavePointPreviewLabels[MEMORY_CARD_PREVIEW_SAVE_POINT_INDEX(preview->savePoint)])), panelObject->panel.contentOriginY.unsignedValue + (y - 3), panelObject->panel.otIndex.signedValue + 1, textColorRgb, TEXT_GLYPH_TABLE_LARGE, TEXT_ALIGNMENT_LEFT, TEXT_DRAW_OUTLINED);
         textDrawString(&detailRequest, saveLabelScratch.text);
         textX                    = originX + panelObject->panel.contentLeft.signedValue;
         x                        = textX + 2;

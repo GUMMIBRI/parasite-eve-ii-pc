@@ -9,6 +9,7 @@
 #include "port/asset_bind.h"
 #include "port/asset_parts.h"
 #include "port/disc_assets.h"
+#include "port/overlay_data.h"
 int peAssetsDump(const char* path);
 
 #ifdef __APPLE__
@@ -62,11 +63,22 @@ static const PeAssetPart* findPart(const char* key)
     return p ? p : searchParts(gPeAsmParts, gPeAsmPartCount, key);
 }
 
+size_t peAssetBindingBytes(const void* array)
+{
+    size_t                n;
+    const PeAssetBinding* b = bindings(&n);
+    for (size_t i = 0; array && i < n; i++) {
+        if (b[i].dst == array) return b[i].size;
+    }
+    return 0;
+}
+
 int peAssetsLoad(struct PeDisc* disc)
 {
     /* A cache belongs to this mounted image. Package IDs recur on the other disc. */
     uint8_t* pkgData[4096] = {0};
     size_t   pkgSize[4096] = {0};
+    unsigned char attempted[4096] = {0};
     size_t          n;
     const PeAssetBinding* b = bindings(&n);
     static unsigned char* loaded;
@@ -84,6 +96,8 @@ int peAssetsLoad(struct PeDisc* disc)
          * in place and room tasks also mutate these arrays. Mounting another
          * disc must fill missing bindings without resetting that live state. */
         if (loaded[i]) continue;
+        /* A linker that pads the section (incremental COFF links) leaves all-zero records between ours. */
+        if (!b[i].key || !b[i].dst) { loaded[i] = 1; continue; }
         const PeAssetPart* part = findPart(b[i].key);
         if (!part) { fprintf(stderr, "[assets] no layout for %s\n", b[i].key); wrong++; continue; }
         size_t want = part->op == PE_ASSET_OP_GRID_TABLE ? (size_t)part->size / 4 * sizeof(void*) : part->size;
@@ -101,7 +115,11 @@ int peAssetsLoad(struct PeDisc* disc)
             continue;
         }
         int pi = part->package;
-        if (!pkgData[pi]) {
+        /* Missing packages are common on the other disc. Cache misses only
+         * for this mount, so each absent package is scanned once and retried
+         * when the next disc is mounted. */
+        if (!attempted[pi]) {
+            attempted[pi] = 1;
             const PeAssetPackage* pk = &gPeAssetPackages[pi];
             pkgData[pi] = pk->stage < 0 ? peDiscReadFile(disc, "SLUS_010.42", &pkgSize[pi])
                                         : peDiscReadPackage(disc, pk->stage, pk->folder, pk->file, &pkgSize[pi]);
@@ -123,12 +141,28 @@ int peAssetsLoad(struct PeDisc* disc)
             const uint32_t* words = (const uint32_t*)(const void*)src; /* PS1 addresses; little endian host */
             const int16_t*  cells = (const int16_t*)b[i].aux;
             const int16_t** out = (const int16_t**)b[i].dst;
-            for (uint32_t k = 0; k < part->size / 4; k++) {
+            /* Every address must name a cell of the bound array; check them all before writing any pointer. */
+            const uint32_t base = part->load + part->cellsOffset;
+            const size_t   cellBytes = peAssetBindingBytes(cells);
+            uint32_t       k = 0;
+            for (; k < part->size / 4; k++) {
                 uint32_t w;
                 memcpy(&w, &words[k], 4);
-                out[k] = w ? cells + (w - part->load - part->cellsOffset) / 2 : NULL;
+                if (w && (w < base || ((w - base) & 1) || (cellBytes && (size_t)(w - base) >= cellBytes))) break;
+            }
+            if (k < part->size / 4) {
+                fprintf(stderr, "[assets] %s: grid entry %u does not point into its cells\n", b[i].key, (unsigned)k);
+                wrong++;
+                continue;
+            }
+            for (k = 0; k < part->size / 4; k++) {
+                uint32_t w;
+                memcpy(&w, &words[k], 4);
+                out[k] = w ? cells + (w - base) / 2 : NULL;
             }
         }
+        /* Disc 2 fills bindings after the initial overlay data was recorded. */
+        peOverlayDataRefresh(b[i].dst, b[i].size);
         loaded[i] = 1;
         filled++;
     }

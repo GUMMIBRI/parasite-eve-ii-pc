@@ -3,12 +3,24 @@
  * event ownership, native file dialogs, audio/clock pause and pad reset).
  * Kept separate from retail headers: their bool typedef is not SDL's ABI. */
 #include <SDL3/SDL.h>
+#include <errno.h>
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
+#include <time.h>
+#ifdef _WIN32
+#include <io.h>
+#define isatty _isatty
+#define fileno _fileno
+#else
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #include <stdlib.h>
 #include <string.h>
 #include <psyz.h>
 #include <psyz/audio.h>
+#include <psyz/input.h>
 #include <psyz/cd.h>
 #include <psyz/video.h>
 #include <psyz/overlay.h>
@@ -16,11 +28,18 @@
 #include <psyz/overlay_sdl3_gpu.h>
 #include <libgpu.h>
 #include "port/host_ui.h"
+#include "port/field_controls.h"
+#include "port/backgrounds.h"
 #include "port/disc_assets.h"
 #include "port/asset_bind.h"
+#include "port/crash_report.h"
 #define STBTT_STATIC
 #define STB_TRUETYPE_IMPLEMENTATION
+/* stb_truetype defines helpers this file does not call; keep the warning on for the rest of the port. */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
 #include "ui/stb_truetype.h"
+#pragma GCC diagnostic pop
 #include "ui/fonts/ibm_plex_sans.ttf.inc"
 #include "../../third_party/psyz/external/SDL/src/render/gpu/shaders/tri_texture.vert.spv.h"
 #include "../../third_party/psyz/external/SDL/src/render/gpu/shaders/tri_texture.vert.msl.h"
@@ -42,17 +61,120 @@ static const Color kPanel={0.075f,0.082f,0.102f,0.96f}, kText={0.93f,0.95f,0.98f
 #include "ui/paint.h"
 #include "ui/gpu.h"
 
-static char discPaths[2][4096], configPath[4096], statusText[256];
+static char discPaths[2][4096], configPath[4096], statusText[1024];
+static char logPath[4096];
+static int logToFile, stderrIsTerminal;
+static char previousCrashReport[4096];
+#ifndef PE2_VERSION
+#define PE2_VERSION "unknown"
+#endif
+static char hdPackPath[4096];
+static int hdEnabled=1;
+/* Artwork packs remain experimental. Aspect-ratio selection is available
+ * independently, including the native-background fallback. */
+#ifdef PE2_HD_BACKGROUNDS_ENABLED
+enum { HD_FEATURES=1 };
+#else
+enum { HD_FEATURES=0 };
+#endif
+
+/* Copies a path, always NUL-terminates, and reports truncation instead of silently cutting. */
+static void copyPath(char* dst,size_t cap,const char* src) {
+    int length=snprintf(dst,cap,"%s",src);
+    if(length<0||(size_t)length>=cap) fprintf(stderr,"[paths] truncated: %s\n",src);
+}
 static int requiredDisc, selectedDisc;
-static const char* const pages[]={"Graphics","Controls","Audio","Discs"};
-static const char* const buttons[]={"Select","L3","R3","Start","Up","Right","Down","Left",
-    "L2","R2","L1","R1","Triangle","Circle","Cross","Square"};
+static const char* const pages[]={"Graphics","Controls","Audio","Discs","Mods"};
+static const char* const buttons[]={"L2","R2","L1","R1","Triangle","Circle","Cross","Square",
+    "Select","L3","R3","Start","Up","Right","Down","Left"};
 static const char* configDir;
 static PsyzOverlayEventFilter_SDL3 previousFilter;
 static SDL_Window* uiWindow;
 
+#ifdef PE2_HD_BACKGROUNDS_ENABLED
+#include "hd_download.inc"
+static void checkHdDownload(void) {
+    if(!host_hd.thread)return;
+    snprintf(statusText,sizeof statusText,"%s %d%%",host_hd.verify_only?"Verifying":"Downloading",SDL_GetAtomicInt(&host_hd.progress));
+    s_overlayState.dirty=1;
+    if(!SDL_GetAtomicInt(&host_hd.done))return;
+    SDL_WaitThread(host_hd.thread,NULL);
+    host_hd.thread=NULL;
+    SDL_SetAtomicInt(&host_hd.busy,0);
+    if(host_hd.success && host_hd.result_activate) {
+        copyPath(hdPackPath,sizeof hdPackPath,host_hd.result_path);
+        copyPath(host_hd.active,sizeof host_hd.active,hdPackPath);
+        copyPath(host_hd.version,sizeof host_hd.version,host_hd.result_version);
+        copyPath(host_hd.archive_sha,sizeof host_hd.archive_sha,host_hd.result_sha);
+        hdEnabled=1;
+        peBackgroundConfigurePack(hdPackPath,1);
+        if(Psyz_VideoGetInternalResolution()<2)Psyz_VideoSetInternalResolution(2);
+    }
+    copyPath(statusText,sizeof statusText,host_hd.result_message);
+}
+static void startHdDownload(int verify) {
+    if(host_hd.thread) {
+        if(!verify)SDL_CompareAndSwapAtomicInt(&host_hd.cancel,0,1);
+        return;
+    }
+    if(verify)copyPath(host_hd.active,sizeof host_hd.active,hdPackPath);
+    host_hd.verify_only=verify;
+    SDL_SetAtomicInt(&host_hd.done,0);
+    SDL_SetAtomicInt(&host_hd.cancel,0);
+    SDL_SetAtomicInt(&host_hd.progress,0);
+    host_hd.thread=SDL_CreateThread(HdWorker,"HD backgrounds",NULL);
+    if(!host_hd.thread)copyPath(statusText,sizeof statusText,"Could not start background installer.");
+}
+static void stopHdDownload(void) {
+    if(host_hd.thread) {
+        SDL_CompareAndSwapAtomicInt(&host_hd.cancel,0,1);
+        SDL_WaitThread(host_hd.thread,NULL);
+    }
+    curl_global_cleanup();
+}
+static void initHdDownload(void) {
+    if(!HdPath(host_hd.root,sizeof host_hd.root,configDir,"mods/upscale") ||
+       !SDL_CreateDirectory(host_hd.root))return;
+    char pointer[4096];
+    if(HdPath(pointer,sizeof pointer,host_hd.root,"active.json")) {
+        cJSON* active=HdJsonFile(pointer,16384);
+        const char* directory=HdString(active,"directory"), *version=HdString(active,"version"), *sha=HdString(active,"sha256");
+        if(directory && version && HdHex(sha) && !strncmp(directory,host_hd.root,strlen(host_hd.root)) &&
+           directory[strlen(host_hd.root)]=='/') {
+            copyPath(host_hd.active,sizeof host_hd.active,directory);
+            copyPath(host_hd.version,sizeof host_hd.version,version);
+            copyPath(host_hd.archive_sha,sizeof host_hd.archive_sha,sha);
+            if(!*hdPackPath)copyPath(hdPackPath,sizeof hdPackPath,directory);
+        }
+        cJSON_Delete(active);
+    }
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    atexit(stopHdDownload);
+}
+#endif
+/* Only the optional movement mode needs axes. Keep other controller kinds and
+ * the original digital default across mode changes. */
+static int screenRelative, enabledAnalogPad;
+int peScreenRelativeMovement(void) { return screenRelative; }
+static void setScreenRelativeMovement(int enabled) {
+    PsyzControllerKind kind = Psyz_PadsSetKind(0, 0, PSYZ_CTRL_QUERY_KIND);
+    if (enabled && kind == PSYZ_CTRL_DIGITAL_PAD) {
+        Psyz_PadsSetKind(0, 0, PSYZ_CTRL_ANALOG_PAD);
+        enabledAnalogPad = 1;
+    } else if (!enabled && enabledAnalogPad) {
+        if (kind == PSYZ_CTRL_ANALOG_PAD) Psyz_PadsSetKind(0, 0, PSYZ_CTRL_DIGITAL_PAD);
+        enabledAnalogPad = 0;
+    }
+    screenRelative = enabled;
+}
+
+#define MOD_ROWS 4
+
+static int pageCount(void) { return HD_FEATURES ? 5 : 4; }
+
 static int rowCount(void) {
-    return s_overlayState.page==0?8:s_overlayState.page==2?1:s_overlayState.page==1?16:2;
+    if(s_overlayState.page==4)return MOD_ROWS;
+    return s_overlayState.page==0?8:s_overlayState.page==2?1:s_overlayState.page==1?17:2;
 }
 
 static int maxScroll(void) { int n=rowCount()-VISIBLE_ROWS; return n>0?n:0; }
@@ -66,40 +188,65 @@ static void ensureRowVisible(void) {
         s_overlayState.scroll=s_overlayState.row-VISIBLE_ROWS+1;
 }
 
-static void setPage(int page) { s_overlayState.page=page;s_overlayState.row=0;s_overlayState.scroll=0; }
+static void setPage(int page) { s_overlayState.page=page;s_overlayState.row=0;s_overlayState.scroll=0;s_overlayState.capture=0; }
 
-static void saveOptions(void) {
+static void applyWidescreen(int enabled) {
+    if(enabled) {
+        Psyz_VideoSetAspectMode(PSYZ_ASPECT_DISPLAY);
+        /* Native VRAM stays independent from the wide display plane at 2x+. */
+        if(Psyz_VideoGetInternalResolution()<2)Psyz_VideoSetInternalResolution(2);
+    }
+    peBackgroundSetWidescreen(enabled);
+}
+
+static void saveOptions(unsigned scale) {
     char temp[4120];
     snprintf(temp,sizeof temp,"%s.tmp",configPath);
     FILE* f=fopen(temp,"w");
     if(!f) { snprintf(statusText,sizeof statusText,"Could not save preferences."); return; }
-    fprintf(f,"disc1=%s\ndisc2=%s\nscale=%u\naspect=%d\ndither=%d\ngeometry=%d\naa=%d\nfilter=%d\nlight=%d\nvolume=%u\n",
-        discPaths[0],discPaths[1],Psyz_VideoGetInternalResolution(),Psyz_VideoGetAspectMode(),
+    fprintf(f,"disc1=%s\ndisc2=%s\nscale=%u\naspect=%d\nwidescreen=%d\ndither=%d\ngeometry=%d\naa=%d\nfilter=%d\nlight=%d\nvolume=%u\n",
+        discPaths[0],discPaths[1],scale,Psyz_VideoGetAspectMode(),
+        peBackgroundGetWidescreen(),
         Psyz_VideoGetDitheringMode(),Psyz_VideoGetGeometryCorrection(),Psyz_VideoGetAntialiasing(),
         Psyz_VideoGetModelFiltering(),Psyz_VideoGetDynamicLighting(),Psyz_AudioGetOutputVolume());
+    fprintf(f,"hd_backgrounds=%d\nhd_background_path=%s\n",hdEnabled,hdPackPath);
+    fprintf(f,"screen_relative_movement=%d\n",screenRelative);
     for(unsigned i=0;i<16;i++) fprintf(f,"key%u=%d\n",i,Psyz_GetKeyboardBinding_SDL3(i));
     int failed=ferror(f); if(fclose(f)) failed=1;
-    if(failed || rename(temp,configPath)) snprintf(statusText,sizeof statusText,"Could not save preferences.");
+    /* rename() cannot replace an existing file on Windows; SDL_RenamePath can. */
+    if(failed || !SDL_RenamePath(temp,configPath)) { remove(temp); snprintf(statusText,sizeof statusText,"Could not save preferences."); }
 }
 
-static void loadOptions(void) {
+static unsigned loadOptions(void) {
+    unsigned scale=Psyz_VideoGetInternalResolution();
     configDir=getenv("PE2_CONFIG_DIR");
     if(!configDir) configDir=SDL_GetPrefPath("parasite-eve","parasite-eve-ii");
     if(!configDir) configDir=".";
     SDL_CreateDirectory(configDir);
     snprintf(configPath,sizeof configPath,"%s/settings.ini",configDir);
-    FILE* f=fopen(configPath,"r"); if(!f)return;
+    FILE* f=fopen(configPath,"r"); if(!f)return scale;
+    int widescreen=0;
+    unsigned requestedScale=0;
     char line[8192];
     while(fgets(line,sizeof line,f)) {
         line[strcspn(line,"\r\n")]=0;
         char* eq=strchr(line,'='); if(!eq)continue; *eq++=0;
         if(!strcmp(line,"disc1")||!strcmp(line,"disc2")) {
-            if(strlen(eq)<sizeof discPaths[0]) strcpy(discPaths[line[4]-'1'],eq);
+            copyPath(discPaths[line[4]-'1'],sizeof discPaths[0],eq);
             continue;
         }
-        char* end; long n=strtol(eq,&end,10); if(*end)continue;
-        if(!strcmp(line,"scale") && n>=1 && n<=8) Psyz_VideoSetInternalResolution((unsigned)n);
+        if(!strcmp(line,"hd_background_path")) {
+            copyPath(hdPackPath,sizeof hdPackPath,eq);
+            continue;
+        }
+        char* end; long n=strtol(eq,&end,10); if(end==eq || *end)continue;
+        if(!strcmp(line,"scale") && n>=1 && n<=8) {
+            requestedScale=(unsigned)n;
+        }
         else if(!strcmp(line,"aspect") && n>=0 && n<=1) Psyz_VideoSetAspectMode(n);
+        else if(!strcmp(line,"widescreen") && n>=0 && n<=1) widescreen=(int)n;
+        else if(!strcmp(line,"hd_backgrounds") && n>=0 && n<=1) hdEnabled=(int)n;
+        else if(!strcmp(line,"screen_relative_movement") && n>=0 && n<=1) setScreenRelativeMovement((int)n);
         else if(!strcmp(line,"dither") && n>=0 && n<=1) Psyz_VideoSetDitheringMode(n);
         else if(!strcmp(line,"geometry") && n>=0 && n<=1) Psyz_VideoSetGeometryCorrection(n);
         else if(!strcmp(line,"aa") && n>=0 && n<=1) Psyz_VideoSetAntialiasing(n);
@@ -111,34 +258,141 @@ static void loadOptions(void) {
             if(!*last && index>=0 && index<16 && n>=0 && n<SDL_SCANCODE_COUNT)
                 Psyz_SetKeyboardBinding_SDL3(index,(SDL_Scancode)n);
         }
+        else fprintf(stderr,"[settings] ignored unknown key: %s\n",line);
     }
     fclose(f);
+    /* Other video setters may flush pending renderer state during startup. */
+    if(requestedScale && Psyz_VideoSetInternalResolution(requestedScale)==0)scale=requestedScale;
+    applyWidescreen(widescreen);
+    return widescreen && scale<2?2:scale;
+}
+
+
+/* A game started from Finder or a desktop launcher has its standard error on /dev/null or the system journal,
+ * so nothing it reports can be found. Then (or when PE2_LOG names a file) standard output and error go to
+ * parasite-eve-ii.log in the preferences folder, rewritten on each start. A terminal, pipe or file the user
+ * chose is left alone. */
+static void openLog(int argc,char** argv) {
+    const char* forced=getenv("PE2_LOG");
+    stderrIsTerminal=isatty(fileno(stderr));
+    int detached=0;
+#ifndef _WIN32
+    struct stat st;
+    detached=fstat(STDERR_FILENO,&st)!=0 || (!stderrIsTerminal && (S_ISCHR(st.st_mode) || S_ISSOCK(st.st_mode)));
+#endif
+    if(forced && *forced) snprintf(logPath,sizeof logPath,"%s",forced);
+    else if(detached && !getenv("PSYZ_HEADLESS")) {
+        size_t n=strlen(configDir);
+        snprintf(logPath,sizeof logPath,"%s%sparasite-eve-ii.log",configDir,n && (configDir[n-1]=='/'||configDir[n-1]=='\\')?"":"/");
+    }
+    else return;
+    fflush(stdout);fflush(stderr);
+#ifndef _WIN32
+    /* Open the log before touching descriptor 2: a failed freopen() closes it, and the next open() (a save being
+     * written) would then receive it and with it everything written to stderr, crash reports included. */
+    FILE* log=fopen(logPath,"w"); /* the SDK headers declare their own open() */
+    if(!log) { logPath[0]=0;return; }
+    int moved=dup2(fileno(log),STDERR_FILENO)>=0;
+    fclose(log);
+    if(!moved) { logPath[0]=0;return; }
+#else
+    if(!freopen(logPath,"w",stderr)) { /* stderr is gone; keep going without a log */
+        logPath[0]=0;return;
+    }
+#endif
+    setvbuf(stderr,NULL,_IONBF,0);
+#ifndef _WIN32
+    dup2(STDERR_FILENO,STDOUT_FILENO);
+    setvbuf(stdout,NULL,_IOLBF,0); /* lines reach the file before a crash can lose them */
+#endif
+    logToFile=1;stderrIsTerminal=0;
+    time_t now=time(NULL);char when[64];
+    strftime(when,sizeof when,"%Y-%m-%d %H:%M:%S",localtime(&now));
+    fprintf(stderr,"Parasite Eve II PC port %s, started %s\nPreferences: %s\nCommand line:",PE2_VERSION,when,configDir);
+    for(int i=0;i<argc;i++)fprintf(stderr," %s",argv[i]);
+    fputc('\n',stderr);
+}
+
+/* Crash reports (src/port/crash_report.c) go next to the log as parasite-eve-ii-crash-<start time>.log. The newest
+ * ten are kept; the next start names the one a crashed run left, once. */
+static int compareNames(const void* a,const void* b) { return strcmp(*(char* const*)a,*(char* const*)b); }
+static void pruneCrashReports(const char* pattern,int keep) {
+    int count=0;
+    char** names=SDL_GlobDirectory(configDir,pattern,0,&count);
+    if(!names)return;
+    qsort(names,(size_t)count,sizeof *names,compareNames); /* the stamp sorts by time */
+    for(int i=0;i<count-keep;i++) {
+        char path[4096];
+        if(snprintf(path,sizeof path,"%s/%s",configDir,names[i])<(int)sizeof path)remove(path);
+    }
+    SDL_free(names);
+}
+static void startCrashReporter(void) {
+    time_t now=time(NULL);char stamp[32];
+    strftime(stamp,sizeof stamp,"%Y%m%d-%H%M%S",localtime(&now));
+    if(peCrashTakePreviousReport(configDir,previousCrashReport,sizeof previousCrashReport))
+        fprintf(stderr,"[crash] the previous run crashed; its crash report is %s\n",previousCrashReport);
+    pruneCrashReports("parasite-eve-ii-crash-*.log",10);
+    pruneCrashReports("parasite-eve-ii-crash-*.dmp",10);
+    peCrashSetOutput(configDir,logToFile?logPath:NULL,stamp);
+    peCrashTestTrigger();
+}
+
+void peHostReportError(const char* format,...) {
+    char message[2048];
+    va_list args;va_start(args,format);vsnprintf(message,sizeof message,format,args);va_end(args);
+    fprintf(stderr,"error: %s\n",message);fflush(stderr);
+    /* Someone at a terminal reads it there; a game started from a launcher shows it in a window. */
+    if(stderrIsTerminal || getenv("PSYZ_HEADLESS"))return;
+    char text[12288];
+    if(logToFile)snprintf(text,sizeof text,"%s\n\nThe log is in:\n%s",message,logPath);
+    else snprintf(text,sizeof text,"%s",message);
+    if(*previousCrashReport) {
+        size_t used=strlen(text);
+        snprintf(text+used,sizeof text-used,"\n\nThe previous run crashed. Its crash report is:\n%s",previousCrashReport);
+    }
+    if(!SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,"Parasite Eve II",text,uiWindow))
+        fprintf(stderr,"(could not show the error window: %s)\n",SDL_GetError());
 }
 
 /* Raw BINs are presented to the SDK through a generated CUE in preferences.
  * The user's image is opened read-only and is never modified. */
+/* Same absolute-path rule for BIN and CUE: '/', '\\' or a drive letter. */
+static int discPathIsAbsolute(const char* path) {
+    return path[0]=='/' || path[0]=='\\' || (path[0] && path[1]==':');
+}
 static int preparePath(const char* path,char out[4096]) {
-    if(strlen(path)>=4096 || strpbrk(path,"\r\n\"")) return 0;
+    if(strlen(path)>=4096 || strpbrk(path,"\r\n\"")) {
+        snprintf(statusText,sizeof statusText,"Cannot use %s: the path is too long or contains a quote or line break. Rename or move the file.",path);
+        return 0;
+    }
     const char* ext=strrchr(path,'.');
     if(ext && !SDL_strcasecmp(ext,".bin")) {
-        char* absolute=SDL_GetCurrentDirectory();
+        int isAbsolute=discPathIsAbsolute(path);
+        char* directory=isAbsolute?NULL:SDL_GetCurrentDirectory();
         char bin[4096];
-        int length=path[0]=='/'?snprintf(bin,sizeof bin,"%s",path):
-            snprintf(bin,sizeof bin,"%s%s",absolute?absolute:"",path);
-        SDL_free(absolute);
-        if(length<0 || length>=(int)sizeof bin)return 0;
+        int length=isAbsolute?snprintf(bin,sizeof bin,"%s",path):
+            snprintf(bin,sizeof bin,"%s%s",directory?directory:"",path);
+        SDL_free(directory);
+        if(length<0 || length>=(int)sizeof bin) {
+            snprintf(statusText,sizeof statusText,"Cannot use %s: the full path is too long.",path);
+            return 0;
+        }
         /* Slot determined after validation; one temporary CUE per candidate. */
         snprintf(out,4096,"%s/selected-image.cue",configDir);
-        FILE* f=fopen(out,"w"); if(!f)return 0;
+        FILE* f=fopen(out,"w");
+        if(!f) {snprintf(statusText,sizeof statusText,"Cannot write %s: %s.",out,strerror(errno));return 0;}
         fprintf(f,"FILE \"%s\" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n",bin);
         int failed=ferror(f); if(fclose(f))failed=1;
+        if(failed)snprintf(statusText,sizeof statusText,"Cannot write %s: %s.",out,strerror(errno));
         return !failed;
     }
-    if(path[0]=='/' || path[0]=='\\' || (path[0] && path[1]==':'))strcpy(out,path);
+    if(discPathIsAbsolute(path))copyPath(out,4096,path);
     else {
         char* directory=SDL_GetCurrentDirectory();
         int length=snprintf(out,4096,"%s%s",directory?directory:"",path);
-        SDL_free(directory);if(length<0||length>=4096)return 0;
+        SDL_free(directory);
+        if(length<0||length>=4096) {snprintf(statusText,sizeof statusText,"Cannot use %s: the full path is too long.",path);return 0;}
     }
     return 1;
 }
@@ -146,34 +400,50 @@ static int preparePath(const char* path,char out[4096]) {
 static int acceptPath(const char* path,int expected) {
     char cue[4096]; if(!preparePath(path,cue))return 0;
     PeDisc* d=peDiscOpen(cue); int number=peDiscNumber(d); peDiscClose(d);
-    if(!number || (expected && number!=expected)) {
+    if(!number || number<1 || number>2 || (expected && number!=expected)) {
         FILE* probe=fopen(path,"rb");
-        if(!probe)snprintf(statusText,sizeof statusText,"Cannot open %s. Check the path and permissions.",path);
+        if(!probe)snprintf(statusText,sizeof statusText,"Cannot open %s: %s.",path,strerror(errno));
         else {
             fclose(probe);
             if(number)snprintf(statusText,sizeof statusText,"This is USA Disc %d, but Disc %d is needed here.",number,expected);
-            else snprintf(statusText,sizeof statusText,"Not a supported USA Parasite Eve II image (keep the CUE next to its BIN, and use the North American release).");
+            else snprintf(statusText,sizeof statusText,"Not a supported image: %s.",peDiscError());
         }
         return 0;
     }
     const char* ext=strrchr(path,'.');
     if(ext && !SDL_strcasecmp(ext,".bin")) {
         char stable[4096]; snprintf(stable,sizeof stable,"%s/disc%d.cue",configDir,number);
-        if(rename(cue,stable))return 0;
-        strcpy(cue,stable);
+        if(!SDL_RenamePath(cue,stable)) {
+            snprintf(statusText,sizeof statusText,"Cannot save %s: %s.",stable,SDL_GetError());
+            fprintf(stderr,"[disc] %s\n",statusText);
+            return 0;
+        }
+        copyPath(cue,sizeof cue,stable);
     }
-    strcpy(discPaths[number-1],cue);
+    fprintf(stderr,"[disc] USA Disc %d: %s\n",number,path);
+    copyPath(discPaths[number-1],sizeof discPaths[0],cue);
     snprintf(statusText,sizeof statusText,"USA Disc %d configured.",number);
     return number;
 }
 
-typedef struct { SDL_AtomicInt done; char* paths[2]; int failed; } DiscDialog;
+typedef struct { SDL_AtomicInt done; char* paths[2]; int failed,cancelled; char error[512]; } DiscDialog;
+enum { DIALOG_CHOSEN, DIALOG_CANCELLED, DIALOG_FAILED };
+static int lastDialogOutcome;
 static void SDLCALL discChosen(void* user,const char* const* files,int filter) {
     DiscDialog* d=user; (void)filter;
-    if(!files)d->failed=1;
+    if(!files) {
+        d->failed=1;
+        snprintf(d->error,sizeof d->error,"Could not open the file chooser: %s",SDL_GetError());
+    }
+    else if(!files[0])d->cancelled=1;
     else for(int i=0;files[i];i++) {
-        if(i>=2) { d->failed=1; break; }
-        d->paths[i]=SDL_strdup(files[i]); if(!d->paths[i])d->failed=1;
+        if(i>=2) {
+            d->failed=1;
+            snprintf(d->error,sizeof d->error,"Select at most two images (Disc 1 and Disc 2).");
+            break;
+        }
+        d->paths[i]=SDL_strdup(files[i]);
+        if(!d->paths[i]) {d->failed=1;snprintf(d->error,sizeof d->error,"Out of memory.");}
     }
     SDL_SetAtomicInt(&d->done,1);
 }
@@ -184,32 +454,77 @@ static int chooseDiscs(SDL_Window* window,int expected) {
     SDL_ShowOpenFileDialog(discChosen,&d,window,filters,1,NULL,expected==0);
     while(!SDL_GetAtomicInt(&d.done)) { SDL_PumpEvents(); SDL_Delay(10); }
     int count=0;
-    if(!d.failed)for(int i=0;i<2;i++) if(d.paths[i])count+=acceptPath(d.paths[i],expected)!=0;
+    lastDialogOutcome=d.failed?DIALOG_FAILED:d.cancelled?DIALOG_CANCELLED:DIALOG_CHOSEN;
+    if(d.failed) {snprintf(statusText,sizeof statusText,"%s",d.error);fprintf(stderr,"[disc] %s\n",d.error);}
+    else for(int i=0;i<2;i++) if(d.paths[i]) {
+        if(acceptPath(d.paths[i],expected))count++;
+        else fprintf(stderr,"[disc] rejected %s: %s\n",d.paths[i],statusText);
+    }
     for(int i=0;i<2;i++)SDL_free(d.paths[i]);
     Psyz_PauseHostClock_SDL3(false);
     s_overlayState.dirty=1;
     return count;
 }
 
+static void chooseBackgroundPack(SDL_Window* window) {
+    DiscDialog d={0};
+    /* Called only by the settings modal, which owns the paused clock/audio. */
+    SDL_ShowOpenFolderDialog(discChosen,&d,window,*hdPackPath?hdPackPath:NULL,false);
+    while(!SDL_GetAtomicInt(&d.done)) {SDL_PumpEvents();SDL_Delay(10);}
+    if(d.failed)snprintf(statusText,sizeof statusText,"Could not open the folder chooser.");
+    else if(d.paths[0]) {
+        SDL_PathInfo info;
+        if(!SDL_GetPathInfo(d.paths[0],&info) || info.type!=SDL_PATHTYPE_DIRECTORY ||
+           !peBackgroundConfigurePack(d.paths[0],1))
+            snprintf(statusText,sizeof statusText,"Choose an available background pack folder.");
+        else {
+            copyPath(hdPackPath,sizeof hdPackPath,d.paths[0]);hdEnabled=1;
+            snprintf(statusText,sizeof statusText,"Pack selected; missing artwork uses the original image.");
+        }
+    }
+    for(int i=0;i<2;i++)SDL_free(d.paths[i]);
+    s_overlayState.dirty=1;
+}
+
 static void rowText(int row,char label[128],char value[256]) {
     value[0]=0;
-    if(s_overlayState.page==0) {
-        const char* labels[]={"Picture detail","Aspect ratio","Dithering","Geometry correction","Fullscreen","Antialiasing","Model filtering","Smooth lighting"};
-        strcpy(label,labels[row]);
-        if(row==0)snprintf(value,256,"%ux",Psyz_VideoGetInternalResolution());
-        if(row==1)strcpy(value,Psyz_VideoGetAspectMode()?"Square pixels":"Classic 4:3");
-        if(row==2)strcpy(value,Psyz_VideoGetDitheringMode()?"Off":"Original");
-        if(row==3)strcpy(value,Psyz_VideoGetGeometryCorrection()?"On":"Off");
-        if(row==4)strcpy(value,(s_overlayGpuWindow && SDL_GetWindowFlags(s_overlayGpuWindow)&SDL_WINDOW_FULLSCREEN)?"On":"Off");
-        if(row==5)strcpy(value,Psyz_VideoGetAntialiasing()?"On":"Off");
-        if(row==6)strcpy(value,Psyz_VideoGetModelFiltering()?"On":"Off");
-        if(row==7)strcpy(value,Psyz_VideoGetDynamicLighting()?"On":"Off");
+    if(s_overlayState.page==0 || s_overlayState.page==4) {
+        if(s_overlayState.page==4)row+=8;
+        const char* labels[]={"Picture detail","Aspect ratio","Dithering","Geometry correction","Fullscreen","Antialiasing","Model filtering","Smooth lighting","HD backgrounds","Background pack","Download / update HD pack","Verify installed files"};
+        snprintf(label,128,"%s",labels[row]);
+        switch(row) {
+        case 0: snprintf(value,256,"%ux",Psyz_VideoGetInternalResolution()); break;
+        case 1: snprintf(value,256,"%s",peBackgroundGetWidescreen()?"Widescreen (16:9)":Psyz_VideoGetAspectMode()?"Square pixels":"Classic 4:3"); break;
+        case 2: snprintf(value,256,"%s",Psyz_VideoGetDitheringMode()?"Off":"Original"); break;
+        case 3: snprintf(value,256,"%s",Psyz_VideoGetGeometryCorrection()?"On":"Off"); break;
+        case 4: snprintf(value,256,"%s",(s_overlayGpuWindow && SDL_GetWindowFlags(s_overlayGpuWindow)&SDL_WINDOW_FULLSCREEN)?"On":"Off"); break;
+        case 5: snprintf(value,256,"%s",Psyz_VideoGetAntialiasing()?"On":"Off"); break;
+        case 6: snprintf(value,256,"%s",Psyz_VideoGetModelFiltering()?"On":"Off"); break;
+        case 7: snprintf(value,256,"%s",Psyz_VideoGetDynamicLighting()?"On":"Off"); break;
+        case 8: snprintf(value,256,"%s",!hdEnabled?"Off":!*hdPackPath?"No pack selected":Psyz_VideoGetInternalResolution()<2?"Requires 2x detail":"On"); break;
+#ifdef PE2_HD_BACKGROUNDS_ENABLED
+        case 11: snprintf(value,256,"Verify"); break;
+        case 10: snprintf(value,256,"%s",host_hd.thread?"Cancel":"Check latest"); break;
+#endif
+        case 9: {
+            const char* name=hdPackPath;
+            for(const char* p=hdPackPath;*p;p++)if((*p=='/' || *p=='\\') && p[1])name=p+1;
+            snprintf(value,256,"%.40s",*name?name:"Choose folder...");
+            break;
+        }
+        default: break;
+        }
     } else if(s_overlayState.page==2) {
-        strcpy(label,"Master volume");snprintf(value,256,"%u%%",Psyz_AudioGetOutputVolume());
+        snprintf(label,128,"Master volume");snprintf(value,256,"%u%%",Psyz_AudioGetOutputVolume());
     } else if(s_overlayState.page==1) {
-        strcpy(label,buttons[row]);
-        snprintf(value,256,"%s",s_overlayState.capture && row==s_overlayState.row?"Press a key...":
-            SDL_GetScancodeName(Psyz_GetKeyboardBinding_SDL3(row)));
+        if(row==0) {
+            strcpy(label,"Field movement");
+            strcpy(value,screenRelative?"Screen-relative":"Original tank");
+            return;
+        }
+        strcpy(label,buttons[row-1]);
+        snprintf(value,256,"%s",s_overlayState.capture==row?"Press a key...":
+            SDL_GetScancodeName(Psyz_GetKeyboardBinding_SDL3(row-1)));
     } else {
         snprintf(label,128,"Disc %d",row+1);
         const char* p=strrchr(discPaths[row],'/'); p=p?p+1:discPaths[row];
@@ -222,8 +537,8 @@ static void paintPanel(OverlaySurface* surface,OverlayLayout* layout) {
     float s=layout->scale;
     FillRoundRect(surface,0,0,680*s,(surface->h-1),16*s,kPanel);
     DrawText(surface,32*s,42*s,24*s,"PARASITE EVE II",kText,ALIGN_LEFT);
-    DrawText(surface,648*s,42*s,14*s,"0.1 alpha / development",kMuted,ALIGN_RIGHT);
-    for(int i=0;i<4;i++)DrawText(surface,(32+i*161)*s,87*s,17*s,pages[i],
+    DrawText(surface,648*s,42*s,14*s,"0.4.0 alpha",kMuted,ALIGN_RIGHT);
+    for(int i=0;i<pageCount();i++)DrawText(surface,(32+i*644/pageCount())*s,87*s,17*s,pages[i],
         s_overlayState.page==i?kAccent:kMuted,ALIGN_LEFT);
     ensureRowVisible();
     int first=s_overlayState.scroll;
@@ -256,8 +571,9 @@ static int refreshPanel(SDL_Window* window) {
     s_overlayWindowW=w;s_overlayWindowH=h;s_overlayLayout=layout;
     if(!OverlaySurfaceResize(&s_overlaySurface,layout.w,layout.h))return 0;
     paintPanel(&s_overlaySurface,&layout);
-    if(getenv("PE2_DUMP_MENU")) {   /* development: the painted panel as a PPM (RGB over black), for a capture-free review */
-        FILE* f=fopen(getenv("PE2_DUMP_MENU"),"wb");
+    const char* dumpMenuPath=getenv("PE2_DUMP_MENU");
+    if(dumpMenuPath) {   /* development: the painted panel as a PPM (RGB over black), for a capture-free review */
+        FILE* f=fopen(dumpMenuPath,"wb");
         if(f) {
             fprintf(f,"P6\n%d %d\n255\n",s_overlaySurface.w,s_overlaySurface.h);
             for(size_t i=0;i<(size_t)s_overlaySurface.w*s_overlaySurface.h;i++) {
@@ -272,10 +588,17 @@ static int refreshPanel(SDL_Window* window) {
 
 static void changeRow(int direction,int activate) {
     int r=s_overlayState.row;
-    if(s_overlayState.page==0) {
+    if(s_overlayState.page==0 || s_overlayState.page==4) {
+        if(s_overlayState.page==4)r+=8;
         if(r==0) { int n=(int)Psyz_VideoGetInternalResolution()+direction;
-            if(n>=1&&n<=8)Psyz_VideoSetInternalResolution(n); }
-        if(r==1)Psyz_VideoSetAspectMode(!Psyz_VideoGetAspectMode());
+            if(n>=(peBackgroundGetWidescreen()?2:1)&&n<=8)Psyz_VideoSetInternalResolution(n); }
+        if(r==1) {
+            int choice=peBackgroundGetWidescreen()?2:Psyz_VideoGetAspectMode()?1:0;
+            int choices=3;
+            choice=(choice+(direction<0?choices-1:1))%choices;
+            applyWidescreen(choice==2);
+            Psyz_VideoSetAspectMode(choice==1?PSYZ_ASPECT_SQUARE:PSYZ_ASPECT_DISPLAY);
+        }
         if(r==2)Psyz_VideoSetDitheringMode(!Psyz_VideoGetDitheringMode());
         if(r==3)Psyz_VideoSetGeometryCorrection(!Psyz_VideoGetGeometryCorrection());
         if(r==4 && s_overlayGpuWindow)SDL_SetWindowFullscreen(s_overlayGpuWindow,
@@ -283,10 +606,21 @@ static void changeRow(int direction,int activate) {
         if(r==5)Psyz_VideoSetAntialiasing(!Psyz_VideoGetAntialiasing());
         if(r==6)Psyz_VideoSetModelFiltering(!Psyz_VideoGetModelFiltering());
         if(r==7)Psyz_VideoSetDynamicLighting(!Psyz_VideoGetDynamicLighting());
+        if(r==8) {
+            hdEnabled=!hdEnabled;peBackgroundConfigurePack(hdPackPath,hdEnabled && HD_FEATURES);
+            if(hdEnabled && !*hdPackPath)snprintf(statusText,sizeof statusText,"Select a background pack folder below.");
+        }
+#ifdef PE2_HD_BACKGROUNDS_ENABLED
+        if((r==10 || r==11) && activate)startHdDownload(r==11);
+#endif
+        if(r==9 && activate)chooseBackgroundPack(s_overlayGpuWindow);
     } else if(s_overlayState.page==2) {
         int n=(int)Psyz_AudioGetOutputVolume()+direction*5;
         Psyz_AudioSetOutputVolume(n<0?0:n>100?100:n);
-    } else if(s_overlayState.page==1 && activate)s_overlayState.capture=1;
+    } else if(s_overlayState.page==1) {
+        if(r==0) { s_overlayState.capture=0;setScreenRelativeMovement(!screenRelative); }
+        else if(activate)s_overlayState.capture=r;
+    }
     else if(s_overlayState.page==3 && activate) {
         if(chooseDiscs(s_overlayGpuWindow,r+1) && requiredDisc==r+1) {
             selectedDisc=requiredDisc;s_overlayState.open=0;
@@ -303,7 +637,7 @@ static void processEvent(const SDL_Event* e) {
         float x=(e->button.x*s_overlayWindowW/w-s_overlayLayout.x)/s_overlayLayout.scale;
         float y=(e->button.y*s_overlayWindowH/h-s_overlayLayout.y)/s_overlayLayout.scale;
         if(y>=60 && y<=100 && x>=20 && x<664) {
-            setPage((int)((x-20)/161));
+            setPage((int)((x-20)*pageCount()/644));
         } else if(y>=101 && x>=20 && x<=660) {
             int first=s_overlayState.scroll;
             int row=first+(int)((y-101)/46);
@@ -322,7 +656,7 @@ static void processEvent(const SDL_Event* e) {
         if(e->key.repeat)return;
         if(s_overlayState.capture) {
             if(e->key.scancode!=SDL_SCANCODE_ESCAPE)
-                Psyz_SetKeyboardBinding_SDL3(s_overlayState.row,e->key.scancode);
+                Psyz_SetKeyboardBinding_SDL3(s_overlayState.capture-1,e->key.scancode);
             s_overlayState.capture=0;s_overlayState.dirty=1;return;
         }
         key=e->key.scancode;
@@ -336,12 +670,12 @@ static void processEvent(const SDL_Event* e) {
         case SDL_GAMEPAD_BUTTON_EAST:case SDL_GAMEPAD_BUTTON_START:key=SDL_SCANCODE_ESCAPE;break;
         case SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER:key=SDL_SCANCODE_TAB;break;
         case SDL_GAMEPAD_BUTTON_LEFT_SHOULDER:
-            setPage((s_overlayState.page+3)%4);break;
+            setPage((s_overlayState.page+pageCount()-1)%pageCount());break;
         default:break;
         }
     }
     if(key==SDL_SCANCODE_ESCAPE)s_overlayState.open=0;
-    if(key==SDL_SCANCODE_TAB)setPage((s_overlayState.page+1)%4);
+    if(key==SDL_SCANCODE_TAB)setPage((s_overlayState.page+1)%pageCount());
     if(key==SDL_SCANCODE_UP)s_overlayState.row=(s_overlayState.row+rowCount()-1)%rowCount();
     if(key==SDL_SCANCODE_DOWN)s_overlayState.row=(s_overlayState.row+1)%rowCount();
     ensureRowVisible();
@@ -353,9 +687,16 @@ static void processEvent(const SDL_Event* e) {
 
 static void settings(void) {
     int wasPaused=Psyz_AudioIsPaused();
+#ifdef PE2_RENDERER_OPENGL
+    /* The fallback panel owns a separate SDL renderer/context. Restore the
+     * game's context before resuming its GL command stream. */
+    SDL_GLContext gameContext=SDL_GL_GetCurrentContext();
+    SDL_Window* gameWindow=SDL_GL_GetCurrentWindow();
+    s_overlayGpuWindow=Psyz_GetWindow_SDL3();
+#endif
     Psyz_PauseHostClock_SDL3(true);Psyz_AudioPause();
     s_overlayState.open=1;s_overlayState.quit=0;
-    if(getenv("PE2_MENU_PAGE")) setPage(atoi(getenv("PE2_MENU_PAGE"))&3);   /* development: open on this page */
+    if(getenv("PE2_MENU_PAGE")) setPage(SDL_clamp(atoi(getenv("PE2_MENU_PAGE")),0,pageCount()-1));   /* development: open on this page */
     SDL_Window* fallback=NULL;SDL_Renderer* renderer=NULL;SDL_Texture* texture=NULL;
     if(!s_overlayGpuDevice) {
         fallback=SDL_CreateWindow("Parasite Eve II - Settings",900,720,SDL_WINDOW_HIGH_PIXEL_DENSITY|SDL_WINDOW_RESIZABLE);
@@ -363,6 +704,9 @@ static void settings(void) {
         if(!renderer) { s_overlayState.open=0; goto done; }
     }
     while(s_overlayState.open) {
+#ifdef PE2_HD_BACKGROUNDS_ENABLED
+        checkHdDownload();
+#endif
         SDL_Window* window=fallback?fallback:s_overlayGpuWindow;
         uiWindow=window;
         if(!window || !refreshPanel(window)) { s_overlayState.open=0; break; }
@@ -383,9 +727,12 @@ static void settings(void) {
             Psyz_VideoVSync(0);
         }
     }
-    SDL_DestroyTexture(texture);SDL_DestroyRenderer(renderer);SDL_DestroyWindow(fallback);
-    saveOptions();
+    saveOptions(Psyz_VideoGetInternalResolution());
 done:
+    SDL_DestroyTexture(texture);SDL_DestroyRenderer(renderer);SDL_DestroyWindow(fallback);
+#ifdef PE2_RENDERER_OPENGL
+    if(gameContext && gameWindow)SDL_GL_MakeCurrent(gameWindow,gameContext);
+#endif
     uiWindow=NULL;s_overlayState.open=0;SDL_ResetKeyboard();Psyz_PauseHostClock_SDL3(false);
     if(!wasPaused)Psyz_AudioUnpause();
     if(s_overlayState.quit) { SDL_Event e={.type=SDL_EVENT_QUIT};SDL_PushEvent(&e); }
@@ -404,34 +751,109 @@ static bool settingsEvent(const SDL_Event* e) {
 }
 
 int peHostStartup(int argc,char** argv,const char** disc) {
-    loadOptions();
-    int menuOnly=0,validateOnly=0;
+    /* Startup can persist settings before the renderer applies its pending
+     * resolution. Preserve the loaded choice instead of the temporary 1x
+     * framebuffer; menu saves still use the live renderer's applied value. */
+    unsigned startupScale=loadOptions();
+#ifdef PE2_HD_BACKGROUNDS_ENABLED
+    initHdDownload();
+    if(argc==2 && (!strcmp(argv[1],"--download-hd") || !strcmp(argv[1],"--verify-hd"))) {
+        startHdDownload(!strcmp(argv[1],"--verify-hd"));
+        while(host_hd.thread){checkHdDownload();SDL_Delay(20);}
+        fprintf(stderr,"%s\n",statusText);
+        if(host_hd.success)saveOptions(startupScale);
+        return host_hd.success?0:-1;
+    }
+#endif
+    openLog(argc,argv);
+    startCrashReporter();
+    int menuOnly=0,validateOnly=0,widescreenSeen=0,hdSeen=0;
+    const char* hdEnvironment=getenv("PE2_HD_BACKGROUNDS");
+    /* Launchers may export an empty variable for a disc the player skipped. */
     const char* explicitDisc=getenv("PE2_DISC");
     const char* explicitDisc2=getenv("PE2_DISC2");
+    if(explicitDisc && !*explicitDisc)explicitDisc=NULL;
+    if(explicitDisc2 && !*explicitDisc2)explicitDisc2=NULL;
     for(int i=1;i<argc;i++) {
         if(!strcmp(argv[i],"--host-menu"))menuOnly=1;
         else if(!strcmp(argv[i],"--validate-discs"))validateOnly=1;
         else if(!strcmp(argv[i],"--disc") && i+1<argc)explicitDisc=argv[++i];
         else if(!strcmp(argv[i],"--disc2") && i+1<argc)explicitDisc2=argv[++i];
+        else if(!HD_FEATURES && !strcmp(argv[i],"--hd-backgrounds")) {
+            fprintf(stderr,"%s: HD background packs are experimental and disabled in this build "
+                           "(configure with -DPE2_HD_BACKGROUNDS=ON).\n",argv[i]);
+            return -1;
+        }
+        else if(!strcmp(argv[i],"--widescreen")) {
+            if(widescreenSeen || i+1>=argc || (strcmp(argv[i+1],"0") && strcmp(argv[i+1],"1"))) {
+                fprintf(stderr,"Missing, invalid or duplicate --widescreen (use 0 or 1).\n");return -1;
+            }
+            widescreenSeen=1;
+            applyWidescreen(argv[++i][0]=='1');
+            if(peBackgroundGetWidescreen() && startupScale<2)startupScale=2;
+        }
+        else if(!strcmp(argv[i],"--hd-backgrounds")) {
+            if(hdSeen || i+1>=argc || !*argv[i+1] || argv[i+1][0]=='-' ||
+               strlen(argv[i+1])>=sizeof hdPackPath || strpbrk(argv[i+1],"\r\n")) {
+                fprintf(stderr,"Missing, invalid or duplicate --hd-backgrounds path.\n");return -1;
+            }
+            hdSeen=1;hdEnabled=1;copyPath(hdPackPath,sizeof hdPackPath,argv[++i]);
+        }
+        else if(!strcmp(argv[i],"--no-hd-backgrounds")) {
+            if(hdSeen) {fprintf(stderr,"Duplicate or conflicting HD background options.\n");return -1;}
+            hdSeen=1;hdEnabled=0;
+        }
         else if(argv[i][0]!='-' && !explicitDisc)explicitDisc=argv[i];
-        else { fprintf(stderr,"usage: %s [disc.cue|disc.bin] [--disc2 image] [--host-menu]\n",argv[0]);return -1; }
+        else {
+            fprintf(stderr,HD_FEATURES?"usage: %s [disc.cue|disc.bin] [--disc2 image] [--host-menu] [--widescreen 0|1] [--hd-backgrounds folder|--no-hd-backgrounds]\n"
+                                      :"usage: %s [disc.cue|disc.bin] [--disc2 image] [--host-menu] [--widescreen 0|1] [--no-hd-backgrounds]\n",argv[0]);
+            return -1;
+        }
     }
-    if(explicitDisc && acceptPath(explicitDisc,1)!=1) {fprintf(stderr,"%s\n",statusText);return -1;}
-    if(explicitDisc2 && acceptPath(explicitDisc2,2)!=2) {fprintf(stderr,"%s\n",statusText);return -1;}
+    if(hdEnvironment && !HD_FEATURES) {
+        fprintf(stderr,"PE2_HD_BACKGROUNDS is ignored: HD backgrounds are disabled in this build.\n");
+        hdEnvironment=NULL;
+    }
+    if(hdEnvironment && !hdSeen) {
+        if(strlen(hdEnvironment)>=sizeof hdPackPath || strpbrk(hdEnvironment,"\r\n")) {
+            fprintf(stderr,"Invalid PE2_HD_BACKGROUNDS path.\n");return -1;
+        }
+        copyPath(hdPackPath,sizeof hdPackPath,hdEnvironment);hdEnabled=1;
+    }
+    if(*hdPackPath && hdPackPath[0]!='/' && hdPackPath[0]!='\\' &&
+       !(hdPackPath[0] && hdPackPath[1]==':')) {
+        char absolute[4096];char* directory=SDL_GetCurrentDirectory();
+        int length=directory?snprintf(absolute,sizeof absolute,"%s%s",directory,hdPackPath):-1;
+        SDL_free(directory);
+        if(length<0 || length>=(int)sizeof absolute) {
+            fprintf(stderr,"Could not resolve background pack path.\n");return -1;
+        }
+        copyPath(hdPackPath,sizeof hdPackPath,absolute);
+    }
+    peBackgroundConfigurePack(hdPackPath,hdEnabled && HD_FEATURES);
+    if(explicitDisc && acceptPath(explicitDisc,1)!=1) {peHostReportError("Disc 1: %s",statusText);return -1;}
+    if(explicitDisc2 && acceptPath(explicitDisc2,2)!=2) {peHostReportError("Disc 2: %s",statusText);return -1;}
     if(validateOnly) {
         for(int i=0;i<2;i++) {
             PeDisc* d=peDiscOpen(discPaths[i]);int number=peDiscNumber(d);peDiscClose(d);
-            if(number!=i+1) {fprintf(stderr,"Disc %d validation failed.\n",i+1);return -1;}
+            if(number!=i+1) {
+                peHostReportError("Disc %d validation failed: %s",i+1,*discPaths[i]?peDiscError():"no image is configured");
+                return -1;
+            }
             fprintf(stderr,"USA Disc %d validated: %s\n",number,discPaths[i]);
         }
-        saveOptions();return 0;
+        saveOptions(startupScale);return 0;
     }
+#ifndef PE2_RENDERER_OPENGL
     s_prevOverlayInit=Psyz_OverlayInit_SDL3GPU(Host_OverlayInitGPU);
     s_prevOverlayRender=Psyz_OverlayRender_SDL3GPU(Host_OverlayRenderGPU);
+#endif
     s_prevOverlayDestroy=Psyz_OverlayDestroyCB(Host_OverlayDestroyGPU);
     previousFilter=Psyz_SetOverlayEventFilter_SDL3(settingsEvent);
     if(menuOnly) {
-        if(!SDL_InitSubSystem(SDL_INIT_VIDEO|SDL_INIT_GAMEPAD))return -1;
+        if(!SDL_InitSubSystem(SDL_INIT_VIDEO|SDL_INIT_GAMEPAD)) {
+            peHostReportError("Cannot start the video system: %s",SDL_GetError());return -1;
+        }
         Psyz_SetTitle("Parasite Eve II - Settings");
         ResetGraph(0);
         DISPENV display;
@@ -441,14 +863,40 @@ int peHostStartup(int argc,char** argv,const char** disc) {
         Psyz_VideoVSync(0);
         settings();return 0;
     }
-    if(!*discPaths[0]) {
-        if(getenv("PSYZ_HEADLESS")) { fprintf(stderr,"Provide Disc 1 with --disc or PE2_DISC.\n");return -1; }
-        if(!SDL_InitSubSystem(SDL_INIT_VIDEO|SDL_INIT_GAMEPAD))return -1;
-        if(!chooseDiscs(NULL,0))return 0;
+    /* Disc 1 comes from the command line, the saved preferences or the file chooser. A saved image that has
+     * moved or a wrong choice asks again rather than quitting without a word. */
+    int videoReady=0;
+    for(;;) {
+        if(*discPaths[0]) {
+            PeDisc* d=peDiscOpen(discPaths[0]);int number=peDiscNumber(d);peDiscClose(d);
+            if(number==1)break;
+            char reason[1024];
+            snprintf(reason,sizeof reason,"%s",number?"it is not Disc 1":peDiscError());
+            if(explicitDisc || getenv("PSYZ_HEADLESS")) {
+                peHostReportError("Disc 1 (%s) cannot be used: %s",discPaths[0],reason);return -1;
+            }
+            peHostReportError("The Disc 1 image chosen before (%s) cannot be used: %s\n\nChoose the Disc 1 image again.",
+                              discPaths[0],reason);
+            discPaths[0][0]=0;
+        }
+        if(getenv("PSYZ_HEADLESS")) {peHostReportError("Provide Disc 1 with --disc or PE2_DISC.");return -1;}
+        if(!videoReady) {
+            if(!SDL_InitSubSystem(SDL_INIT_VIDEO|SDL_INIT_GAMEPAD)) {
+                peHostReportError("Cannot start the video system: %s",SDL_GetError());return -1;
+            }
+            videoReady=1;
+        }
+        statusText[0]=0;
+        chooseDiscs(NULL,0);
+        if(lastDialogOutcome==DIALOG_CANCELLED) {fprintf(stderr,"No disc image chosen; exiting.\n");return 0;}
+        if(lastDialogOutcome==DIALOG_FAILED) {peHostReportError("%s",statusText);return -1;}
+        if(!*discPaths[0]) {
+            if(*discPaths[1] && !strncmp(statusText,"USA Disc 2",10))
+                peHostReportError("That image is Disc 2. Choose the Disc 1 image (you can select both discs at once).");
+            else peHostReportError("%s",*statusText?statusText:"The chosen file cannot be used as Disc 1.");
+        }
     }
-    PeDisc* d=peDiscOpen(discPaths[0]);int valid=peDiscNumber(d)==1;peDiscClose(d);
-    if(!valid) {fprintf(stderr,"Configured Disc 1 is unavailable or unsupported.\n");return -1;}
-    saveOptions();*disc=discPaths[0];return 1;
+    saveOptions(menuOnly?Psyz_VideoGetInternalResolution():startupScale);*disc=discPaths[0];return 1;
 }
 
 int peHostSwapDisc(int number) {
@@ -459,11 +907,22 @@ int peHostSwapDisc(int number) {
     snprintf(statusText,sizeof statusText,"Please select USA Disc %d.",number);
     if(!*discPaths[number-1])settings();
     requiredDisc=0;
-    if(!*discPaths[number-1] || s_overlayState.quit)return 0;
+    if(!*discPaths[number-1] || s_overlayState.quit) {
+        fprintf(stderr,"[disc] no Disc %d image chosen\n",number);return 0;
+    }
     PeDisc* d=peDiscOpen(discPaths[number-1]);
-    if(peDiscNumber(d)!=number) {peDiscClose(d);return 0;}
+    int found=peDiscNumber(d);
+    if(found!=number) {
+        peHostReportError("Disc %d (%s) cannot be used: %s",number,discPaths[number-1],
+                          found?"it is a different disc":peDiscError());
+        peDiscClose(d);return 0;
+    }
     Psyz_CdShellOpen(1);
-    if(Psyz_CdSetDiskPath(discPaths[number-1])) {Psyz_CdShellOpen(0);peDiscClose(d);return 0;}
+    if(Psyz_CdSetDiskPath(discPaths[number-1])) {
+        peHostReportError("Cannot mount Disc %d (%s).",number,discPaths[number-1]);
+        Psyz_CdShellOpen(0);peDiscClose(d);return 0;
+    }
+    fprintf(stderr,"[disc] mounted Disc %d: %s\n",number,discPaths[number-1]);
     peAssetsLoad(d);
     peDiscClose(d);return 1;
 }

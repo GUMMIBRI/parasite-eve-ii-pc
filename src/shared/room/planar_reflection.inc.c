@@ -1,4 +1,7 @@
 #include "planar_reflection.h"
+#ifdef __psyz
+#include "port/backgrounds.h"
+#endif
 
 #include <psyz.h>
 #include <libgte.h>
@@ -806,8 +809,11 @@ static void _planarReflectionUpdatePlayer(Task* reflectionTask)
                     blendQuad->u1 = blendQuad->u3 = blendQuad->x1 + PLANAR_REFLECTION_SCREEN_HALF_WIDTH + captureX - extent->texturePageX;
                     blendQuad->v0 = blendQuad->v1 = blendQuad->y0 + PLANAR_REFLECTION_SCREEN_HALF_HEIGHT;
                     blendQuad->v2 = blendQuad->v3 = blendQuad->y2 + PLANAR_REFLECTION_SCREEN_HALF_HEIGHT;
-                    addPrim(&gGpuCurrentOt[(((extent->orderingDepthFoot << gDisplayState.otDepthShift) & PLANAR_REFLECTION_OT_DEPTH_MASK) >> 4) + reflectionModel->otOffset - PLANAR_REFLECTION_BLEND_DEPTH_BIAS],
-                            blendQuad);
+                    void* blendSlot=&gGpuCurrentOt[(((extent->orderingDepthFoot << gDisplayState.otDepthShift) & PLANAR_REFLECTION_OT_DEPTH_MASK) >> 4) + reflectionModel->otOffset - PLANAR_REFLECTION_BLEND_DEPTH_BIAS];
+#ifdef __psyz
+                    if (peBackgroundQueueReflection(blendSlot,gDisplayState.drawBuffer,blendQuad)) continue;
+#endif
+                    addPrim(blendSlot,blendQuad);
                 }
                 textureMode    = gGpuPrimCursor;
                 gGpuPrimCursor = (u8*)gGpuPrimCursor + sizeof(DR_TPAGE);

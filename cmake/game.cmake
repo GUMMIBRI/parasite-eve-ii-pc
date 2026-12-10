@@ -11,6 +11,7 @@ target_include_directories(game_main PUBLIC include include/decomp
 target_compile_definitions(game_main PUBLIC __psyz SKIP_ASM)
 target_compile_options(game_main PRIVATE -w -Wno-incompatible-function-pointer-types -g -fno-omit-frame-pointer -include port/gpu_len.h)
 target_link_libraries(game_main PUBLIC psyz)
+target_compile_options(game_main PRIVATE "SHELL:-include port/random.h")
 
 # Overlay packages linked into the executable. The PS1 game swaps overlay code in and out of one address range;
 # on the host a package is compiled in and its names resolve at link time. Packages share global names
@@ -194,11 +195,21 @@ set_property(SOURCE src/actors/actor_00700/actor_00700.c
 add_library(game_overlays OBJECT ${PE_OVERLAY_LIST})
 target_sources(game_overlays PRIVATE src/port/area_updates.c)
 target_sources(game_overlays PRIVATE src/port/encounter_spots.c)
+# Development-location bounds: the stage directories' tables and the C arrays they borrow.
+target_sources(game_overlays PRIVATE src/port/location_tables.c src/port/location_extents.c)
 target_include_directories(game_overlays PUBLIC include include/decomp
     ${PE_GENERATED_DIR})
 target_compile_definitions(game_overlays PUBLIC __psyz SKIP_ASM)
 target_compile_options(game_overlays PRIVATE -w -Wno-incompatible-function-pointer-types -g -fno-omit-frame-pointer -include port/gpu_len.h)
 target_link_libraries(game_overlays PUBLIC psyz)
+target_compile_options(game_overlays PRIVATE "SHELL:-include port/random.h")
+# MinGW's lld does not keep the overlays' .bss in link order, so the overlay data markers (src/port/overlay_data.c)
+# could not bound it: their zero-initialized data goes to .data instead, which keeps that order.
+set(PE_OVERLAY_DATA_OPTIONS "")
+if(WIN32)
+    set(PE_OVERLAY_DATA_OPTIONS -fno-zero-initialized-in-bss)
+endif()
+target_compile_options(game_overlays PRIVATE ${PE_OVERLAY_DATA_OPTIONS})
 
 set_property(SOURCE src/stages/akropolis/rooms/helicopter_landing_pad/helicopter_landing_pad.c
     APPEND PROPERTY COMPILE_DEFINITIONS actorMsgPlaceEuler=gHelipadLiftPlaceEuler)
@@ -245,13 +256,45 @@ set_property(SOURCE src/stages/akropolis/actors/helicopter_landing_pad_no_9/heli
 if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/port/asm_data.c)
     file(WRITE ${CMAKE_CURRENT_SOURCE_DIR}/src/port/asm_data.c "")
 endif()
-add_executable(parasite-eve-ii-pc src/port/main.c src/port/psyq_host.c src/port/memory_card.c src/port/fixed_log.c src/port/pad_trace.c src/port/lzss.c src/port/tmd_dispatch.c src/port/tmd_prim.c src/port/tmd_ops.c src/port/mdec_vlc.c src/port/tmd_source.c src/port/tmd_layout.c src/port/cap_asset.c src/port/cap_resource.c src/port/disc_assets.c src/port/asset_loader.c src/port/asset_registry.c src/port/asset_parts_table.c src/port/asm_data.c src/port/globals.c src/port/unresolved_stubs.c $<TARGET_OBJECTS:game_main>
-    $<TARGET_OBJECTS:game_overlays>)
+# Markers linked directly around the overlay objects: their writable data lies between them and is restored on each
+# return to the title, as the PS1 reloads overlays from the disc (src/port/overlay_data.c).
+add_library(pe_overlay_data_begin OBJECT src/port/overlay_data_begin.c)
+add_library(pe_overlay_data_end OBJECT src/port/overlay_data_end.c)
+foreach(_marker pe_overlay_data_begin pe_overlay_data_end)
+    target_include_directories(${_marker} PRIVATE include)
+endforeach()
+add_executable(parasite-eve-ii-pc src/port/main.c src/port/psyq_host.c src/port/heap.c src/port/memory_card.c src/port/fixed_log.c src/port/pad_trace.c src/port/lzss.c src/port/tmd_dispatch.c src/port/tmd_prim.c src/port/tmd_ops.c src/port/model_cull.c src/port/mdec_vlc.c src/port/tmd_source.c src/port/tmd_layout.c src/port/cap_asset.c src/port/cap_resource.c src/port/disc_assets.c src/port/asset_loader.c src/port/asset_registry.c src/port/asset_parts_table.c src/port/asm_data.c src/port/globals.c src/port/unresolved_stubs.c src/port/overlay_data.c $<TARGET_OBJECTS:game_main>)
 target_include_directories(parasite-eve-ii-pc PRIVATE include include/decomp src/main)
 target_compile_definitions(parasite-eve-ii-pc PRIVATE __psyz SKIP_ASM)
-target_link_libraries(parasite-eve-ii-pc PRIVATE psyz)
-target_sources(parasite-eve-ii-pc PRIVATE src/port/spu_voice_attributes.c)
-target_sources(parasite-eve-ii-pc PRIVATE src/port/host_ui.c)
+# The port's own sources build with warnings on (the decompiled game code under game_main/game_overlays keeps -w).
+target_compile_options(parasite-eve-ii-pc PRIVATE -Wall -Wextra -Wno-unused-parameter)
+if(PSYZ_RENDERER STREQUAL "sdl3_gl")
+    target_compile_definitions(parasite-eve-ii-pc PRIVATE PE2_RENDERER_OPENGL=1)
+endif()
+target_link_libraries(parasite-eve-ii-pc PRIVATE psyz ${CMAKE_DL_LIBS})
+target_sources(parasite-eve-ii-pc PRIVATE src/port/spu_voice_attributes.c src/port/crash_report.c src/port/location_check.c)
+# The version the log header and crash reports name: the project version, plus the commit when built from git
+# (recorded when CMake configures).
+find_package(Git QUIET)
+set(PE2_VERSION_STRING ${PROJECT_VERSION})
+if(GIT_FOUND)
+    execute_process(COMMAND ${GIT_EXECUTABLE} describe --always --dirty --abbrev=10
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} OUTPUT_VARIABLE _pe_git_revision
+        OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET RESULT_VARIABLE _pe_git_result)
+    if(_pe_git_result EQUAL 0 AND _pe_git_revision)
+        set(PE2_VERSION_STRING "${PROJECT_VERSION} (${_pe_git_revision})")
+    endif()
+endif()
+set_property(SOURCE src/port/main.c src/port/host_ui.c APPEND PROPERTY COMPILE_DEFINITIONS "PE2_VERSION=\"${PE2_VERSION_STRING}\"")
+option(PE2_HD_BACKGROUNDS "Show the experimental HD background pack options" OFF)
+if(PE2_HD_BACKGROUNDS)
+    include(${CMAKE_CURRENT_LIST_DIR}/hd_download.cmake)
+    target_compile_definitions(parasite-eve-ii-pc PRIVATE PE2_HD_BACKGROUNDS_ENABLED=1)
+endif()
+target_sources(parasite-eve-ii-pc PRIVATE src/port/host_ui.c src/port/backgrounds.c src/port/background_coverage.c src/port/background_pack.c src/port/gpu_state.c src/port/background_foreground.c src/port/foreground_ot.c src/port/foreground_pack.c src/port/foreground_stage.c)
+# Overlay objects, base and variant units, come last, between their data markers (pe_overlay_data_end is added at
+# the end of this file). Host sources must be added above this line.
+target_sources(parasite-eve-ii-pc PRIVATE $<TARGET_OBJECTS:pe_overlay_data_begin> $<TARGET_OBJECTS:game_overlays>)
 
 # Variant units: a package compiled from another package's shared source with its own -D parameters.
 # Each is a separate object library so the parameters stay per package (see docs/PORT_PLAN.md).
@@ -270,6 +313,10 @@ function(pe_overlay_variant pkg unit src defs hdr)
         target_compile_definitions(${tgt} PRIVATE __psyz SKIP_ASM ${defs})
         target_compile_options(${tgt} PRIVATE -w -Wno-incompatible-function-pointer-types -Wno-return-mismatch)
         target_link_libraries(${tgt} PRIVATE psyz)
+        # Variant rooms and actors emit the same host GPU packets as base units.
+        target_compile_options(${tgt} PRIVATE "SHELL:-include port/gpu_len.h")
+        target_compile_options(${tgt} PRIVATE "SHELL:-include port/random.h")
+        target_compile_options(${tgt} PRIVATE ${PE_OVERLAY_DATA_OPTIONS})
         if(hdr)
             target_compile_options(${tgt} PRIVATE -include ${CMAKE_CURRENT_SOURCE_DIR}/${hdr})
         endif()
@@ -368,3 +415,33 @@ if(PE_ALL_OVERLAYS AND PE_ALL_VARIANTS AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/cm
     pe_rename_object(game_overlays src/rooms/dryfield_water_tower/dryfield_water_tower_2.c
         "roomVariantWaterTowerMsg=PE_rooms_dryfield_water_tower_dryfield_water_tower_roomVariantWaterTowerMsg;waterTowerSoundMsg=PE_rooms_dryfield_water_tower_dryfield_water_tower_waterTowerSoundMsg")
 endif()
+
+# Real definitions of the overlays' common symbols, so that they are linked with the rest of the overlay data
+# (tools/port/gen_overlay_commons.py). Then the end marker closes the overlay objects: nothing may be added to the
+# game's sources after this.
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+get_target_property(_pe_game_sources parasite-eve-ii-pc SOURCES)
+set(_pe_overlay_object_targets game_overlays)
+foreach(_s IN LISTS _pe_game_sources)
+    if(_s MATCHES "^\\$<TARGET_OBJECTS:(pe_var_[^>]+)>$")
+        list(APPEND _pe_overlay_object_targets ${CMAKE_MATCH_1})
+    endif()
+endforeach()
+set(_pe_overlay_object_list "")
+foreach(_t IN LISTS _pe_overlay_object_targets)
+    string(APPEND _pe_overlay_object_list "$<JOIN:$<TARGET_OBJECTS:${_t}>,\n>\n")
+endforeach()
+file(GENERATE OUTPUT ${CMAKE_BINARY_DIR}/overlay_objects.txt CONTENT "${_pe_overlay_object_list}")
+# Runs on every build after the overlay objects: Makefile generators cannot depend on another target's object files.
+# The generator rewrites overlay_commons.c only when its contents change.
+add_custom_target(pe_overlay_commons_source
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/generated
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/port/gen_overlay_commons.py --nm ${CMAKE_NM}
+        --output ${CMAKE_BINARY_DIR}/generated/overlay_commons.c @${CMAKE_BINARY_DIR}/overlay_objects.txt
+    BYPRODUCTS ${CMAKE_BINARY_DIR}/generated/overlay_commons.c
+    COMMENT "Defining the overlays' common symbols"
+    VERBATIM)
+add_dependencies(pe_overlay_commons_source ${_pe_overlay_object_targets})
+add_library(pe_overlay_commons OBJECT ${CMAKE_BINARY_DIR}/generated/overlay_commons.c)
+add_dependencies(pe_overlay_commons pe_overlay_commons_source)
+target_sources(parasite-eve-ii-pc PRIVATE $<TARGET_OBJECTS:pe_overlay_commons> $<TARGET_OBJECTS:pe_overlay_data_end>)

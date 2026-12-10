@@ -65,42 +65,6 @@ static void FillRoundRect(OverlaySurface *s, float x, float y, float w, float h,
     }
 }
 
-/* A capsule: the thick line segment the chevrons are made of. */
-static void DrawSegment(OverlaySurface *s, float ax, float ay, float bx,
-                        float by, float width, Color c) {
-    float minX = (ax < bx ? ax : bx) - width - 1.0f;
-    float maxX = (ax > bx ? ax : bx) + width + 1.0f;
-    float minY = (ay < by ? ay : by) - width - 1.0f;
-    float maxY = (ay > by ? ay : by) + width + 1.0f;
-    float ex = bx - ax, ey = by - ay;
-    float length2 = ex * ex + ey * ey;
-    int ix, iy;
-
-    for (iy = (int)floorf(minY); iy < (int)ceilf(maxY); iy++) {
-        for (ix = (int)floorf(minX); ix < (int)ceilf(maxX); ix++) {
-            float px = (float)ix + 0.5f - ax;
-            float py = (float)iy + 0.5f - ay;
-            float t = length2 > 0.0f ? (px * ex + py * ey) / length2 : 0.0f;
-            float qx, qy, d;
-
-            t = Clamp01(t);
-            qx = px - ex * t;
-            qy = py - ey * t;
-            d = sqrtf(qx * qx + qy * qy) - width * 0.5f;
-            BlendPixel(s, ix, iy, c, Clamp01(0.5f - d));
-        }
-    }
-}
-
-static void DrawChevron(OverlaySurface *s, float cx, float cy, float size,
-                        int direction, float width, Color c) {
-    float tipX = cx + (float)direction * size * 0.5f;
-    float backX = cx - (float)direction * size * 0.5f;
-
-    DrawSegment(s, backX, cy - size, tipX, cy, width, c);
-    DrawSegment(s, backX, cy + size, tipX, cy, width, c);
-}
-
 /* ---- text ---- */
 
 static stbtt_fontinfo s_font;

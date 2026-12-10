@@ -1,4 +1,11 @@
 #include "gamemain.h"
+#ifdef __psyz
+#include "port/backgrounds.h"
+#include "port/overlay_data.h"
+#include "main/wipsys.h"
+#include "gameplay/area_entry.h"
+#include <stdlib.h>
+#endif
 
 #include <psyz.h>
 #include <libgte.h>
@@ -183,6 +190,14 @@ static void _gameMainInitialize(void)
     memConfigureImageMemory(GAME_STAGE_NONE, 0);
     memInitHeaps();
     taskResetDefaultList();
+#ifdef __psyz
+    // The PS1 reloads every overlay from the disc after a reset; resident native overlays restore their data.
+    if (_gGameMainInitializationCount == GAME_MAIN_FIRST_INITIALIZATION) {
+        peOverlayDataSnapshot();
+    } else {
+        peOverlayDataRestore();
+    }
+#endif
     actorRenderResetLists();
     _gameMainInitGraphics();
 
@@ -210,6 +225,14 @@ void displayPresentTaskFrame(s32 bufferIndex)
 
     flipMode = gDisplayTaskFlipControlSnapshot & DISPLAY_FLIP_MODE_MASK;
     if (flipMode != DISPLAY_FLIP_HOLD) {
+#ifdef __psyz
+        peBackgroundBeginFrame(gDisplayState.drawEnv[bufferIndex].clip.y);
+        int noImage=gDisplayTaskImageSourceSnapshot==DISPLAY_IMAGE_NONE;
+        int held=peBackgroundKeepDoorCoverage(noImage);
+        if((noImage && !held) ||
+           streamMovieRequiresNativeBackground() || gDisplayState.vramYOffset)
+            peBackgroundSetCoverage(gDisplayState.drawEnv[bufferIndex].clip.y,0,320);
+#endif
         PutDrawEnv(&gDisplayState.drawEnv[bufferIndex]);
         PutDispEnv(&gDisplayState.dispEnv[bufferIndex]);
         if (flipMode == DISPLAY_FLIP_FULL) {
@@ -221,7 +244,11 @@ void displayPresentTaskFrame(s32 bufferIndex)
                 streamPresentMovieFrame();
                 gDisplayState.drawBuffer = savedDrawBuffer;
             }
+#ifdef __psyz
+            peBackgroundSubmitOt(gGpuFrameOrderingTables[gDisplayState.otBuffer].tag,0);
+#else
             DrawOTag((OT_TYPE*)gGpuFrameOrderingTables[gDisplayState.otBuffer].tag);
+#endif
         } else if (gDisplayTaskImageSourceSnapshot == DISPLAY_IMAGE_TRANSITION_STRIPS) {
             displayUploadBackgroundImage(bufferIndex);
         } else if (gDisplayTaskImageSourceSnapshot == DISPLAY_IMAGE_ROOM_SLOT) {
@@ -229,10 +256,38 @@ void displayPresentTaskFrame(s32 bufferIndex)
         }
         // The snapshot is read as a signed byte; keep its high-bit behavior.
         if ((s8)gDisplayTaskFlipControlSnapshot < DISPLAY_FLIP_SKIP_TASK_OT) {
+#ifdef __psyz
+            peBackgroundSubmitOt(gGpuTaskOrderingTables[bufferIndex].tag,0);
+#else
             DrawOTag((OT_TYPE*)gGpuTaskOrderingTables[bufferIndex].tag);
+#endif
         }
+#ifdef __psyz
+        /* Pad-poll checkpoints can precede the menu draw. Capture a completed
+         * task buffer instead, only for an explicit UI diagnostic. */
+        if(getenv("PE2_CAPTURE_UI_FRAME") && gGameSession && gGameSession->uiOpen) {
+            static unsigned uiFrame;
+            PeBackgroundSimulationState simulation={.ui_frame=++uiFrame,
+                .anim_frame=gDisplayState.animFrame,.frame_count=gDisplayState.frameCount,
+                .loop_count=gDisplayState.loopCount,.loop_ticks=gDisplayState.loopTicks,
+                .random_lcg=gRandomLcgState,.random_bios=Psyz_RandState()};
+            peBackgroundEndFrame(gDisplayState.drawEnv[bufferIndex].clip.y,0,gDisplayState.gameTick,gDisplayState.vsyncCount,&simulation);
+        } else peBackgroundEndFrame(gDisplayState.drawEnv[bufferIndex].clip.y,0,gDisplayState.gameTick,gDisplayState.vsyncCount,NULL);
+#endif
     }
 }
+
+#ifdef __psyz
+/* Hash only defined matrix values, excluding padding and host pointers. */
+static uint64_t _displayHashDiagnosticMatrix(uint64_t hash,const MATRIX* matrix)
+{
+    for(unsigned i=0;i<12;i++) {
+        uint32_t value=i<9?(uint32_t)(int32_t)matrix->m[i/3][i%3]:(uint32_t)matrix->t[i-9];
+        for(unsigned byte=0;byte<4;byte++) {hash^=(value>>(8*byte))&255;hash*=UINT64_C(1099511628211);}
+    }
+    return hash;
+}
+#endif
 
 /// Presents one game-loop framebuffer and its resident ordering table.
 ///
@@ -242,6 +297,14 @@ void displayPresentTaskFrame(s32 bufferIndex)
 /// of reused buffers must have finished; image/movie storage must survive transfer.
 static inline void _displayPresentFrame(s32 bufferIndex)
 {
+#ifdef __psyz
+    peBackgroundBeginFrame(gDisplayState.drawEnv[bufferIndex].clip.y);
+    int noImage=gDisplayState.control.flags.imageSource==DISPLAY_IMAGE_NONE;
+    int held=peBackgroundKeepDoorCoverage(noImage);
+    if((noImage && !held) ||
+       streamMovieRequiresNativeBackground() || gDisplayState.vramYOffset)
+        peBackgroundSetCoverage(gDisplayState.drawEnv[bufferIndex].clip.y,0,320);
+#endif
     PutDrawEnv(&gDisplayState.drawEnv[bufferIndex]);
     PutDispEnv(&gDisplayState.dispEnv[bufferIndex]);
     if (gDisplayState.control.flags.imageSource != DISPLAY_IMAGE_NONE) {
@@ -249,8 +312,59 @@ static inline void _displayPresentFrame(s32 bufferIndex)
     }
     streamPresentMovieFrame();
     if (gDisplayState.skipDraw == 0) {
+#ifdef __psyz
+        peBackgroundSubmitOt(gGpuFrameOrderingTables[bufferIndex].tag,1);
+#else
         DrawOTag((OT_TYPE*)gGpuFrameOrderingTables[bufferIndex].tag);
+#endif
     }
+#ifdef __psyz
+    PeBackgroundSimulationState simulation={.anim_frame=gDisplayState.animFrame,.frame_count=gDisplayState.frameCount,
+        .loop_count=gDisplayState.loopCount,.loop_ticks=gDisplayState.loopTicks,.random_lcg=gRandomLcgState,.random_bios=Psyz_RandState()};
+    int fieldReady=gDisplayState.skipDraw==0 && !gCdCmdQueue.blockGamePause &&
+        gFsCdOperationStatus==FILE_SYSTEM_CD_OPERATION_COMPLETE && gpuExtIsDisplayEnabled() &&
+        gDisplayState.pendingMode==DISPLAY_MODE_NONE;
+    /* Borrow player coordinates only for an opted-in, ready-field diagnostic. */
+    const MATRIX* playerRoot=fieldReady && getenv("PE2_SURVEY_TARGET") ? playerStatusCoordMtx(&gPlayerStatus) : NULL;
+    if(playerRoot) {
+        simulation.player_root_valid=1;
+        for(unsigned i=0;i<9;i++)simulation.player_root[i]=playerRoot->m[i/3][i%3];
+        for(unsigned i=0;i<3;i++)simulation.player_root[9+i]=playerRoot->t[i];
+        const Task* player=gPlayerActorTasks[PLAYER_ACTOR_TASK_PLAYER];
+        if(player && player->bodyKind==TASK_BODY_TMD && player->extra.tmd) {
+            const TmdObject* model=player->extra.tmd;
+            if(model->coords && model->partCount>0 && model->partCount<=1024) {
+                simulation.player_parts=model->partCount;
+                simulation.player_pose_hash=simulation.player_composed_hash=UINT64_C(14695981039346656037);
+                for(int i=0;i<model->partCount;i++) {
+                    simulation.player_pose_hash=_displayHashDiagnosticMatrix(simulation.player_pose_hash,&model->coords[i].coord);
+                    simulation.player_composed_hash=_displayHashDiagnosticMatrix(simulation.player_composed_hash,&model->coords[i].workm);
+                }
+                simulation.view_hash=_displayHashDiagnosticMatrix(UINT64_C(14695981039346656037),&gGfxViewCoord.coord);
+            }
+        }
+    }
+    if(fieldReady && getenv("PE2_SURVEY_TARGET")) {
+        static PeBackgroundModelState modelStates[64];
+        const TmdListNode* node=gTmdList.next;
+        simulation.models=modelStates;simulation.models_complete=1;
+        for(;node && simulation.model_count<64;node=node->next) {
+            const TmdObject* model=PARENT_OF(node,TmdObject,link);
+            PeBackgroundModelState* state=&modelStates[simulation.model_count++];
+            *state=(PeBackgroundModelState){.parts=model->partCount,.flags=model->flags};
+            if(!model->coords || model->partCount<=0 || model->partCount>1024) {simulation.models_complete=0;continue;}
+            for(unsigned i=0;i<3;i++)state->root_translation[i]=model->coords[0].coord.t[i];
+            state->local_hash=state->composed_hash=UINT64_C(14695981039346656037);
+            for(int i=0;i<model->partCount;i++) {
+                state->local_hash=_displayHashDiagnosticMatrix(state->local_hash,&model->coords[i].coord);
+                state->composed_hash=_displayHashDiagnosticMatrix(state->composed_hash,&model->coords[i].workm);
+            }
+        }
+        if(node)simulation.models_complete=0;
+    }
+    peBackgroundEndFrame(gDisplayState.drawEnv[bufferIndex].clip.y,
+        fieldReady,gDisplayState.gameTick,gDisplayState.vsyncCount,&simulation);
+#endif
 }
 
 /// Presents a due framebuffer and services the resident drivers at vertical blank.
@@ -659,6 +773,13 @@ void displayUploadBackgroundImage(s32 bufferIndex)
     s32  offsetY;
     s8   offsetYByte;
 
+#ifdef __psyz
+    if(gGameSession) {
+        const GameLocationKey* location=&gGameSession->location;
+        peBackgroundSetLocation(location->stage,location->area,location->view,
+                                location->roomState,location->warp,location->variant);
+    } else peBackgroundSetLocation(0,0,0,0,0,0);
+#endif
     // Crop contiguous pixels at the top or bottom without extending the image workspace.
     if (gCdCmdQueue.imageLayout == FILE_SYSTEM_IMAGE_CONTIGUOUS) {
         if (gDisplayState.vramYOffset >= 0) {
@@ -671,6 +792,10 @@ void displayUploadBackgroundImage(s32 bufferIndex)
             rect.w = FILE_SYSTEM_IMAGE_WIDTH;
             rect.h = FILE_SYSTEM_IMAGE_HEIGHT - gDisplayState.vramYOffset;
             LoadImage(&rect, gFsImageWorkspacePtr->strips[0]);
+#ifdef __psyz
+            if(!streamMovieRequiresNativeBackground())
+                peBackgroundDraw(gFsImageWorkspacePtr,0,bufferIndex*DISPLAY_BUFFER_STRIDE_ROWS,gDisplayState.vramYOffset);
+#endif
             return;
         }
         if (bufferIndex == 0) {
@@ -709,6 +834,10 @@ void displayUploadBackgroundImage(s32 bufferIndex)
             stripIndex++;
         } while ((u32)(stripIndex & DISPLAY_BACKGROUND_STRIP_INDEX_MASK) < (u32)ARRAY_SIZE(gFsImageWorkspacePtr->strips));
     }
+#ifdef __psyz
+    if(gCdCmdQueue.imageLayout==FILE_SYSTEM_IMAGE_STRIPS && !streamMovieRequiresNativeBackground())
+        peBackgroundDraw(gFsImageWorkspacePtr,1,bufferIndex*DISPLAY_BUFFER_STRIDE_ROWS,gDisplayState.vramYOffset);
+#endif
 }
 
 void displaySetFrameTiming(s32 timingMode)
@@ -739,6 +868,9 @@ void gpuClearFrameOrderingTable(s16 bufferIndex)
 {
     OT_TYPE* tableStart = gGpuFrameOtTags[bufferIndex];
     ClearOTagR(tableStart, GPU_ORDERING_TABLE_BUFFER_ENTRIES);
+#ifdef __psyz
+    peForegroundBeginOt(tableStart,GPU_ORDERING_TABLE_BUFFER_ENTRIES);
+#endif
     // End at the first frame tag instead of following the SDK's trailing packets.
     GPU_OT_SET_END(tableStart);
 }
