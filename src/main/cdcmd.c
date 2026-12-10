@@ -94,15 +94,20 @@ static const s32* _gCdCmdMovieWorkspaceBytesByStage[10] = {
     NULL,
 };
 
-void* cdCmdReservePlaybackBuffers(void)
+#ifdef __psyz
+/* Compressed scene images survive camera-local heap resets. Their headers
+ * remain cached while the native allocator can return a different block on
+ * every reservation. Keep the CD write cursor and decode input stable too.
+ * Two MiB covers the original console's entire main RAM, hence every valid
+ * resident scene payload; the original heap reservation is still performed. */
+static _Alignas(16) u8 _gNativeSceneDecodeBuffer[2 * 1024 * 1024];
+#endif
+
+static void _cdCmdReserveSceneBuffers(void)
 {
-    enum { CD_COMMAND_TITLE_MOVIE_WORKSPACE_BYTES = 0x4B000 };
     CdCmdQueue* queue;
     u16         vlcBufferKind;
     u8          timingBufferKind;
-    const s32*  areaWorkspaceBytes;
-    s32         workspaceBytes;
-
     queue = &gCdCmdQueue;
     if (queue->sceneBuffersNeeded != 0) {
         // Reserve scene storage first so later movie/model allocations cannot consume it.
@@ -111,6 +116,11 @@ void* cdCmdReservePlaybackBuffers(void)
             switch (vlcBufferKind) {
                 case STREAM_VLC_BUFFER_ALLOCATE:
                     queue->vlcTable = memMalloc(STREAM_VLC_TABLE_BYTES, true);
+#ifdef __psyz
+                    /* A camera reload can reserve a different native block.
+                     * The previous table's built flag does not initialize it. */
+                    queue->vlcTableBuilt = 0;
+#endif
                     break;
                 case STREAM_VLC_BUFFER_ACTOR_0:
                     gGameSession->field_7C = 0;
@@ -125,7 +135,7 @@ void* cdCmdReservePlaybackBuffers(void)
                     queue->vlcTable        = (u16*)gFsActorBuffer2Base;
                     break;
             }
-            if (queue->vlcTableBuilt == 0) {
+            if (queue->vlcTableBuilt == 0 && queue->vlcTable != NULL) {
                 DecDCTvlcBuild(queue->vlcTable);
                 queue->vlcTableBuilt = 1;
             }
@@ -164,11 +174,34 @@ void* cdCmdReservePlaybackBuffers(void)
         }
 
         queue->timingCursor = queue->timingBuffer;
+        /* Audio can enable pacing before the first image's timing payload is
+         * decoded. Host allocations (including reused actor storage) contain
+         * arbitrary old words: start on the existing zero/end sentinel until
+         * the decoder supplies the first real timing table. */
+        if (queue->timingBuffer != NULL && queue->sceneStream->data.scene.timingBufferBytes >= sizeof(u32)) {
+            queue->timingBuffer[0] = CD_COMMAND_TIMING_END;
+        }
         if (queue->decodeBufferBytes != 0) {
             queue->decodeBuffer = memMalloc(queue->decodeBufferBytes, true);
+#ifdef __psyz
+            if (queue->decodeBuffer != NULL && (u32)queue->decodeBufferBytes <= sizeof(_gNativeSceneDecodeBuffer)) {
+                /* The reservation only proves the game's heap had room; nothing frees the decode buffer, so release
+                 * the block now instead of leaking one per scene. */
+                memFreeFromHeap(queue->decodeBuffer, true);
+                queue->decodeBuffer = _gNativeSceneDecodeBuffer;
+            }
+#endif
         }
     }
 
+}
+
+void* cdCmdReservePlaybackBuffers(void)
+{
+    enum { CD_COMMAND_TITLE_MOVIE_WORKSPACE_BYTES = 0x4B000 };
+    const s32* areaWorkspaceBytes;
+    s32 workspaceBytes;
+    _cdCmdReserveSceneBuffers();
     _gCdCmdMovieWorkspace = NULL;
     if (gGameSession->location.stage == GAME_STAGE_NONE) {
         _gCdCmdMovieWorkspace = memMalloc(CD_COMMAND_TITLE_MOVIE_WORKSPACE_BYTES, true);
@@ -184,6 +217,19 @@ void* cdCmdReservePlaybackBuffers(void)
         }
     }
     return _gCdCmdMovieWorkspace;
+}
+
+int cdCmdEnsurePlaybackBuffers(void)
+{
+    CdCmdQueue* queue=&gCdCmdQueue;
+    if (!queue->sceneBuffersNeeded) return 1;
+    if (queue->sceneStream == NULL) return 0;
+    if (queue->decodeBuffer == NULL && queue->timingBuffer == NULL && queue->vlcTable == NULL) {
+        _cdCmdReserveSceneBuffers();
+    }
+    return (queue->decodeBufferBytes == 0 || queue->decodeBuffer != NULL) &&
+        (queue->sceneStream->control.scene.timingBufferKind == STREAM_TIMING_BUFFER_NONE || queue->timingBuffer != NULL) &&
+        (queue->sceneVlcTableMode != STREAM_SCENE_VLC_RESERVED_TABLE || queue->vlcTable != NULL);
 }
 
 /// Resets request-handler progress and retires the head of a nonempty ring.
@@ -1233,7 +1279,7 @@ void cdCmdSceneViewChangeNoOp(void)
 void cdCmdEnqueueScenePlayback(void)
 {
     CdCmdQueue* queue;
-    u8          commandArgs[sizeof(queue->entries[0].args.bytes)];
+    u8          commandArgs[sizeof(queue->entries[0].args.bytes)] = { 0 };   // the opcode ignores the bytes it does not write
 
     queue = &gCdCmdQueue;
     if (queue->sceneSlotIndex > CD_COMMAND_NO_SCENE_SLOT) {
@@ -1254,7 +1300,7 @@ void cdCmdEnqueueScenePlayback(void)
 static void _cdCmdStageScenePlayback(void)
 {
     CdCmdQueue* queue;
-    u8          commandArgs[sizeof(queue->entries[0].args.bytes)];
+    u8          commandArgs[sizeof(queue->entries[0].args.bytes)] = { 0 };   // the opcode ignores the bytes it does not write
 
     queue = &gCdCmdQueue;
     if (queue->sceneSlotIndex > CD_COMMAND_NO_SCENE_SLOT) {
@@ -1267,7 +1313,7 @@ static void _cdCmdStageScenePlayback(void)
 void cdCmdEnqueueSceneAudioStart(void)
 {
     CdCmdQueue* queue;
-    u8          commandArgs[sizeof(queue->entries[0].args.bytes)];
+    u8          commandArgs[sizeof(queue->entries[0].args.bytes)] = { 0 };   // the opcode ignores the bytes it does not write
 
     queue = &gCdCmdQueue;
     if (queue->sceneSlotIndex > CD_COMMAND_NO_SCENE_SLOT) {
@@ -1281,7 +1327,7 @@ void cdCmdEnqueueSceneAudioStart(void)
 void cdCmdStageSceneAudioStart(void)
 {
     CdCmdQueue* queue;
-    u8          commandArgs[sizeof(queue->entries[0].args.bytes)];
+    u8          commandArgs[sizeof(queue->entries[0].args.bytes)] = { 0 };   // the opcode ignores the bytes it does not write
 
     queue = &gCdCmdQueue;
     if (queue->sceneSlotIndex > CD_COMMAND_NO_SCENE_SLOT) {

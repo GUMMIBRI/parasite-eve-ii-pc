@@ -11,16 +11,18 @@ PlayStation runtime library (Psy-Q) on top of SDL3. It follows the architecture 
 
 ## Status
 
-**Pre-alpha.** The [0.2-alpha release](https://github.com/khasinski/parasite-eve-ii-pc/releases/tag/0.2) has downloads for macOS (Apple silicon, signed and notarized), Linux (x86-64 and ARM64) and Windows (experimental), plus a save editor. The game boots from your disc images and plays the
+**Pre-alpha.** The [0.4.0-alpha release](https://github.com/khasinski/parasite-eve-ii-pc/releases/tag/0.4.0) has downloads for macOS (Apple silicon, signed and notarized), Linux (x86-64 and ARM64) and Windows (experimental), plus a save editor. The game boots from your disc images and plays the
 opening movie, the title screen and New Game. Recorded New Game input reaches the Acropolis helicopter landing pad,
 including No. 9 combat and transformer damage. Native gameplay and save/reload have since been exercised through Dryfield and into the Shelter Laboratory on macOS; later story progression remains unverified.
+
+Optional widescreen HD backgrounds are installed from the game. Open **Esc → Mods → Download / update HD pack**, then select **2×** or higher in Graphics. To install manually, extract the ZIP from the [background pack page](https://pe.polanka.ovh/pe2/) and choose the extracted folder under **Mods → Background pack**. The artwork is a work in progress.
 
 Known limits:
 
 - All five stages are linked and load (Akropolis, Dryfield, Dryfield by night, the mine, the Shelter / Neo Ark; the last two need disc 2), with native progression exercised into the Shelter Laboratory on macOS. Attract demos are disabled.
 - Audio, movies and saves are incomplete.
 - Played on macOS (arm64) only. The Linux ARM64 build was started with both discs on Ubuntu 24.04 and renders; Linux x86-64 and Windows are built in CI but not run on a real PC yet.
-- The host menu has Graphics (detail, aspect, dithering, geometry correction, fullscreen, antialiasing, model filtering, smooth lighting), Controls, Audio and Discs pages; widescreen, frame interpolation, HD packs and mods are not there yet (the first game's port has them).
+- The host menu has Graphics (detail, aspect, dithering, geometry correction, fullscreen, antialiasing, model filtering, smooth lighting), Controls, Audio and Discs pages; widescreen selection is available; HD background packs remain experimental (see [HD backgrounds](docs/HD_BACKGROUNDS.md)). Frame interpolation is still in development.
 
 ## What you need
 
@@ -47,6 +49,38 @@ cmake --build build --parallel
 Put the second disc next to the first (or pick it when the game asks for it). You can also set `PE2_DISC` instead of
 passing the path. Host tests: `cmake --build build --target host_tests && ctest --test-dir build`. Nothing from your
 disc is ever committed: `tools/ci/check_no_game_data.sh` enforces that.
+
+**If it does not start:** a disc or start-up error is shown in a window and written to the log. Started from a
+terminal, the log is the terminal itself. Started from Finder or a desktop launcher, it is `parasite-eve-ii.log` in the
+preferences folder, rewritten on each start: `~/Library/Application Support/parasite-eve/parasite-eve-ii/` on macOS,
+`~/.local/share/parasite-eve/parasite-eve-ii/` on Linux, `%APPDATA%\parasite-eve\parasite-eve-ii\` on Windows. Attach
+that file to a bug report. `PE2_LOG=<file>` writes the log to a file of your choice.
+
+**If it crashes:** a crash report is written to the same folder as `parasite-eve-ii-crash-<start time>.log` (for example
+`parasite-eve-ii-crash-20261121-142530.log`), one per crashed run; normal starts never overwrite it, and the newest ten
+are kept. It names the version, the system, the signal or exception and fault address, the stage/area/view/room, disc,
+pad tick and frame counters, a native backtrace and the last lines of the log. On Windows a minidump
+(`parasite-eve-ii-crash-<start time>.dmp`) is written next to it. The next start prints the report's path in the log
+(and in the start-up error window, if one is shown). Attach the crash report, and the minidump if there is one, to
+the bug report. Backtrace addresses that are not symbolised can be resolved against the same build with
+`atos -o parasite-eve-ii-pc -l <load address> <address>` (macOS) or `addr2line -f -e parasite-eve-ii-pc <offset>`
+(Linux `+0x` offsets, Windows `module+offset`, adding the image base 0x140000000 for a MinGW executable).
+
+Controls → Field movement offers **Original tank** (default) and **Screen-relative**.
+Screen-relative lets Aya walk toward the pressed D-pad direction, bound direction key, or left-stick direction.
+A light tilt walks and a full tilt runs. Each fixed camera uses its own screen directions.
+
+Graphics → Aspect ratio offers Classic 4:3, Square pixels and Widescreen (16:9).
+`--widescreen 0|1` overrides the saved preference in normal builds as well.
+Use `--widescreen 1 --no-hd-backgrounds` to select native backgrounds explicitly.
+On the GPU renderer, scenes without an extended background use the original
+centred image with black side regions; models can occupy the wider view. No
+scenery is generated. Selecting widescreen sets Picture detail to at least 2x.
+Software rendering and native feedback/unsupported transition frames retain
+4:3. Experimental artwork
+packs still require `-DPE2_HD_BACKGROUNDS=ON`, which adds the HD background rows
+and `--hd-backgrounds /path/to/pack`. See
+[HD backgrounds](docs/HD_BACKGROUNDS.md) for the format and current limits.
 `tools/ci/check_host_casts.sh [build-dir]` re-runs the game sources with the pointer/int cast warnings the build otherwise hides (`-w`); it must report none.
 
 **Contributors:** the layout sources are committed and the extraction tooling (splat split, `ninja_config.py`, disc
@@ -59,15 +93,22 @@ and copy the result back (see [docs/PORT_PLAN.md](docs/PORT_PLAN.md)).
 | Variable | Effect |
 | --- | --- |
 | `PE2_SKIPINTRO=1` | skip the opening movie |
+| `PE2_LOG=<file>` | write standard output and error to this file (rewritten on each start) |
+| `PE2_TEST_CRASH=segv\|abort\|stack\|fpe\|ill` | crash on purpose right after start-up, to check the crash report |
+| `PE2_HD_BACKGROUNDS=<directory>` | experimental local PE2BG1 atlas pack (builds with `-DPE2_HD_BACKGROUNDS=ON` only); use Picture detail 2x+ and `--widescreen 0|1`; missing/invalid art retains 4:3 |
+| `PE2_DUMP_BACKGROUNDS=<directory>` | export native RGB555 backdrops and observed logical locations for local artwork work; never commit these exports |
+| `PE2_DUMP_FRAME=<tick>:<file.ppm>` | capture the actual presenter, including HD/widescreen framing; `PSYZ_HEADLESS=gpu` uses a hidden GPU window |
 | `PE2_DUMP_VRAM=<tick>:<file>` | write the raw VRAM once at that pad tick; `tools/port/export_vram.py` turns it into a PNG (no screen capture needed) |
 | `PE2_DEBUG_PORT=<port>` | start PsyZ's HTTP debug server on 127.0.0.1: `curl localhost:<port>/screenshot -o shot.png` captures what the window shows (the real renderer, unlike the VRAM dump) |
 | `PE2_MENU_PAGE=<0-3>` | open the host menu on this page (with `--host-menu`) |
 | `PE2_DUMP_MENU=<file.ppm>` | write the painted host menu (`--host-menu`) as a PPM, for review without a screen capture |
 | `PE2_WARP=<tick>:stage,area,view,roomState,warp,variant[;<tick>:...]` | change stage during play at that pad tick (the session-start path a stage change takes); up to 8, separated by `;` |
-| `PE2_START_LOCATION=stage,area,view,roomState,warp,variant` | new game starts there (stages 1-5; stages 4 and 5 need `--disc2`) |
+| `PE2_START_LOCATION=stage,area,view,roomState,warp,variant` | new game starts there (stages 1-5; stages 4 and 5 need `--disc2`); a room state or warp outside the area's tables is rejected with a `[location]` log line |
+| `PE2_LOCATION_AUDIT=1` | list every area's room/warp counts, check every warp trigger against them, then exit; `tools/port/location_sweep.py` starts a game at each warp |
 | `PE2_FAST=1` | no frame limiter during movies |
 | `PE2_AUTOPRESS=<tick>` | scripted Start/Cross from that tick |
-| `PE2_PAD_REPLAY=<file>` / `PE2_PAD_RECORD=<file>` | replay or record input (see `tools/port/make_gallery_input.py`) |
+| `PE2_PAD_REPLAY=<file>` / `PE2_PAD_RECORD=<file>` | replay or record input (see `tools/port/make_gallery_input.py`); both default PsyZ to emulated time (`PSYZ_AUDIO_CLOCK=video`, `PSYZ_RASTER_CLOCK=virtual`) so a replay is repeatable; set either to `host` to opt out |
+| `PE2_TRACE=1` / `PE2_TRACE=state` | log the pad tick every 60 ticks; `state` adds location, event state, game clocks, RNG, HP/EXP and player position, to compare two replays line by line |
 | `PE2_DUMP_ASSETS=<file>` | write one hash per array loaded from the disc (to compare two builds or two discs) |
 
 ## How it is built
@@ -107,7 +148,8 @@ by Square Enix. The screenshots show the game running from the author's own disc
 
 Project code is released under [CC0 1.0](LICENSE), as the decompilation it is derived from. Game assets and the game's
 copyrighted content are not included and remain the property of their owners. PsyZ and its dependencies carry their own
-licenses (see `third_party/psyz` and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
+licenses. The optional field movement adapter in `src/gameplay/field_controls.c` is MPL 2.0
+(see `third_party/psyz` and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 
 <!-- gummibri-kofi -->
 ## Support GUMMIBRI's port work

@@ -201,8 +201,8 @@ static void WATER_WAVE_STRIPS_DRAW_FUNCTION(Task* task)
         WATER_WAVE_STRIPS_HIDDEN_VIEW_COUNT  = 2
     };
     SVECTOR                            vertex0, vertex1, vertex2, vertex3;
-    long                               screenXY0, screenXY1, screenXY2, screenXY3;
-    long                               projectionScale, projectionFlags;
+    s32                                screenXY0, screenXY1, screenXY2, screenXY3;
+    s32                                projectionScale, projectionFlags;
     s32                                wavePhase;
     const WATER_WAVE_STRIPS_SURFACE_T* surface;
     WaterQuadScratch*                  strip;
@@ -298,6 +298,9 @@ static void WATER_WAVE_STRIPS_DRAW_FUNCTION(Task* task)
                 GPU_PRIMITIVE_XY_WORD(quad, 2) = screenXY2;
                 GPU_PRIMITIVE_XY_WORD(quad, 3) = screenXY3;
                 WATER_WAVE_STRIPS_SET_FIRST_STRIP_COLOURS(quad);
+#ifdef WATER_WAVE_STRIPS_CLIP_FIRST
+                WATER_WAVE_STRIPS_CLIP_FIRST(quad);
+#endif
                 WATER_WAVE_STRIPS_QUEUE_QUAD();
             }
         }
@@ -346,3 +349,5 @@ static void WATER_WAVE_STRIPS_DRAW_FUNCTION(Task* task)
 #undef WATER_WAVE_STRIPS_RESET_ACTOR_LOAD_CURSOR
 #undef WATER_WAVE_STRIPS_AMPLITUDE_SHIFT
 #undef WATER_WAVE_STRIPS_PACKET_CURSOR
+
+#undef WATER_WAVE_STRIPS_CLIP_FIRST

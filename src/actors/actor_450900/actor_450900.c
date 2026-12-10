@@ -170,11 +170,19 @@ TaskDesc gActor450900Tasks[ACTOR_450900_TASK_COUNT] = {
 /// the installed animations are finished.
 #include "assets/rooms/shelter/b6_growth_room/companion_bank.inc"
 
-/// Installs the companion's six clips and adjacent words into its 32-word bank extension.
-static AnimationBankCopyRequest _gActor450900CompanionAnimationBankCopy = { _gActor450900CompanionAnimationSets, ANIMATION_BANK_EXTENSION_CAPACITY };
+/// Installs `_gActor450900CompanionAnimationSets` as the companion bank's extension ids 47 onward.
+///
+/// The original copied 32 words, reading past the list into adjacent package data
+/// that no script plays; the port copies only the list. Dispatch borrows the request;
+/// the copied clips stay borrowed through playback.
+static AnimationBankCopyRequest _gActor450900CompanionAnimationBankCopy = { _gActor450900CompanionAnimationSets, ARRAY_SIZE(_gActor450900CompanionAnimationSets) };
 
-/// Installs the player's ten clips and adjacent words into its 32-word bank extension.
-static AnimationBankCopyRequest _gActor450900PlayerAnimationBankCopy = { _gActor450900PlayerAnimationSets, ANIMATION_BANK_EXTENSION_CAPACITY };
+/// Installs `_gActor450900PlayerAnimationSets` as the player bank's extension ids 47 onward.
+///
+/// The original copied 32 words, reading past the list into adjacent package data
+/// that no script plays; the port copies only the list. Dispatch borrows the request;
+/// the copied clips stay borrowed through playback.
+static AnimationBankCopyRequest _gActor450900PlayerAnimationBankCopy = { _gActor450900PlayerAnimationSets, ARRAY_SIZE(_gActor450900PlayerAnimationSets) };
 
 /// Unplayed clip-47 reset preset at the start of the companion request run.
 ///
@@ -556,6 +564,13 @@ static void _actor450900CompanionDistressTask(Task* task)
             if (gSceneCombatState.actorControl != SCENE_COMBAT_ACTORS_RUNNING) {
                 break;
             }
+            // The room controller can run before the companion is attached, or
+            // after it has left. Keep reaction timing paused until its model is live.
+            if (companionTask == NULL || companionTask->bodyKind != TASK_BODY_TMD ||
+                companionTask->extra.tmd == NULL || companionTask->extra.tmd->coords == NULL ||
+                companionTask->extra.tmd->partCount == 0) {
+                break;
+            }
             // Count eligible updates across visits; demo playback retains the counter.
             if (gMcSaveData[MEMORY_CARD_SAVE_LIVE].state.demoScene != ACTOR_450900_DISTRESS_DEMO_SCENE) {
                 gMapNeoArkCompanionDistressTicks = gMapNeoArkCompanionDistressTicks + 1;
@@ -564,7 +579,7 @@ static void _actor450900CompanionDistressTask(Task* task)
             if (_gActor450900PostChoiceConversationStarted == false && gMcSaveData[MEMORY_CARD_SAVE_LIVE].state.companionHp > 0 && distressTicks >= 0) {
                 _gActor450900CompanionDistressStarted = state;
                 if (distressTicks % ACTOR_450900_REACTION_PERIOD_TICKS == 0) {
-                    companionCoord = gameGetTaskSlot(GAME_TASK_SLOT_COMPANION)->extra.tmd->coords;
+                    companionCoord = companionTask->extra.tmd->coords;
                     pan            = (s8)worldCoordGetOriginAudioPan(companionCoord);
                     depth          = (s8)worldCoordGetOriginAudioDepth(companionCoord);
                     if (rand() & 1) {

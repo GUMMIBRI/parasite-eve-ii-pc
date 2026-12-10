@@ -5,6 +5,10 @@
 #include <libgpu.h>
 
 #include "common.h"
+#ifdef __psyz
+#include "port/background_foreground.h"
+#include <psyz/video.h>
+#endif
 
 #include "gameplay/action_prompt.h"
 #include "gameplay/area.h"
@@ -737,6 +741,9 @@ static void _shelterR47ConsoleDrawScrollingBackdrop(s16 scrollPixels)
     SpriteDrawModePacket* packet;
     SPRT*                 sprite;
 
+#ifdef __psyz
+    if (Psyz_VideoGetWidescreen()) scrollPixels = 54 + (scrollPixels * 212 + 160) / 320;
+#endif
     packet         = gGpuPrimCursor;
     sprite         = &packet->sprite.sprt;
     gGpuPrimCursor = packet + 1;
@@ -750,6 +757,9 @@ static void _shelterR47ConsoleDrawScrollingBackdrop(s16 scrollPixels)
     sprite->h     = 0xF0;
     sprite->code |= SPRITE_SOURCE_RAW_TEXTURE;
     addPrim(&gGpuCurrentOt[SHELTER_R47_CONSOLE_BACKDROP_OT], packet);
+#ifdef __psyz
+    peForegroundRegister(gGpuCurrentOt,packet,4000);
+#endif
 
     packet         = gGpuPrimCursor;
     sprite         = &packet->sprite.sprt;
@@ -764,6 +774,9 @@ static void _shelterR47ConsoleDrawScrollingBackdrop(s16 scrollPixels)
     sprite->h     = 0xF0;
     sprite->code |= SPRITE_SOURCE_RAW_TEXTURE;
     addPrim(&gGpuCurrentOt[SHELTER_R47_CONSOLE_BACKDROP_OT], packet);
+#ifdef __psyz
+    peForegroundRegister(gGpuCurrentOt,packet,4001);
+#endif
 
     packet         = gGpuPrimCursor;
     sprite         = &packet->sprite.sprt;
@@ -778,6 +791,9 @@ static void _shelterR47ConsoleDrawScrollingBackdrop(s16 scrollPixels)
     sprite->h     = 0xF0;
     sprite->code |= SPRITE_SOURCE_RAW_TEXTURE;
     addPrim(&gGpuCurrentOt[SHELTER_R47_CONSOLE_BACKDROP_OT], packet);
+#ifdef __psyz
+    peForegroundRegister(gGpuCurrentOt,packet,4002);
+#endif
 }
 
 /// Fades the console to black, saves its switches and releases the session.

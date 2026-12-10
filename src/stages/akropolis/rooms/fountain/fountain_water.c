@@ -1,6 +1,9 @@
 #include "stages/akropolis/rooms/fountain.h"
 
 #include <psyz.h>
+#ifdef __psyz
+#include "port/backgrounds.h"
+#endif
 #include <libgte.h>
 #include <libgpu.h>
 #include <libgte.h>
@@ -515,6 +518,11 @@ static void _akropolisFountainWaterMovieTask(Task* task)
                     pageCommand    = gGpuPrimCursor;
                     movieSprite->w = movieTexture->data.movie.width;
                     movieSprite->h = movieTexture->data.movie.height;
+#ifdef __psyz
+                    peBackgroundQueueMovieTiles(&gGpuCurrentOt[orderingTableSlot],gDisplayState.drawBuffer,
+                                                movieSprite->x0+160,movieSprite->y0+120,
+                                                movieSprite->w,movieSprite->h);
+#endif
                     addPrim(&gGpuCurrentOt[orderingTableSlot], movieSprite);
 
                     gGpuPrimCursor = pageCommand + 1;

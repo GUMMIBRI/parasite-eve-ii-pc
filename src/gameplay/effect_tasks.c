@@ -1294,17 +1294,22 @@ void effectLineTaskA3(Task* task)
             work->move.vy = (RANDOM_LCG_DRAW() & 0x1FF) + 0x200;
             RANDOM_LCG_ADVANCE();
             work->move.vz = 0x80 - (RANDOM_LCG_DRAW() & 0xFF);
+            /* Rotate the launch direction through the muzzle once. The muzzle is the flash's coordinate, which no
+             * longer changes, and the flash can die first: it keeps ageing while effects are paused and these lines
+             * do not. The PS1 read its freed matrix every frame; the host keeps the rotated direction instead. */
+            gte_SetRotMatrix(&work->parent->coord);
+            gte_ldv0(&work->move);
+            gte_rtv0();
+            gte_stsv(&work->move);
+            work->parent  = NULL;
             task->state   = EFFECT_DRAW_TASK_ACTIVE;
         }
         block                  = SCRATCH_STACK_RESERVE_BLOCK(EffectLineScratch);
         block->endpoints[0].vx = coord->workm.t[0];
         block->endpoints[0].vy = coord->workm.t[1];
         block->endpoints[0].vz = coord->workm.t[2];
-        // Rotate the launch direction into the view frame and lengthen it with age.
-        gte_SetRotMatrix(&work->parent->coord);
-        gte_ldv0(&work->move);
-        gte_rtv0();
-        gte_stsv(&block->endpoints[1]);
+        // Rotate the muzzle-frame launch direction into the view frame and lengthen it with age.
+        block->endpoints[1] = work->move;
         gte_SetRotMatrix(&gGfxViewCoord.workm);
         gte_ldv0(&block->endpoints[1]);
         gte_rtv0();
@@ -1890,6 +1895,7 @@ void effectControlTask6E(Task* task)
         EFFECT_RELOAD_LONG_SPARK_ARG     = (3 << 16) | EFFECT_MUZZLE_SPARK_RANDOM_DRIFT | 512,
         EFFECT_RELOAD_DURATION_GATE_MASK = 0xF0000,
         EFFECT_RELOAD_DEFAULT_TICKS      = 12,
+        EFFECT_RELOAD_RELEASE            = EFFECT_DRAW_TASK_ACTIVE + 1,
     };
     EffectWork* work;
     GfxCoord*   ejectionCoord;
@@ -1897,6 +1903,10 @@ void effectControlTask6E(Task* task)
 
     ejectionCoord = task->extra.coordBody->coord;
     work          = task->spawnArg2.pointer;
+    if (task->state == EFFECT_RELOAD_RELEASE) {
+        effectKillTask(work, task);
+        return;
+    }
     if (task->state == EFFECT_DRAW_TASK_NEW) {
         if (task->spawnArg1.value & EFFECT_RELOAD_DURATION_GATE_MASK) {
             work->scale = (u32)task->spawnArg1.value >> 16;
@@ -1921,7 +1931,10 @@ void effectControlTask6E(Task* task)
     effectSpawn(EFFECT_091, ejectionCoord, task->spawnArg1.value, 0);
     work->age++;
     if (work->age > work->scale - 1) {
-        effectKillTask(work, task);
+        // Each piece orients its launch from this coordinate on its first update, which can come after
+        // this one. The original died here and the last piece read the freed coordinate (still intact on
+        // the PS1); stay alive one more update, spawning nothing, so it reads live data.
+        task->state = EFFECT_RELOAD_RELEASE;
     }
 }
 

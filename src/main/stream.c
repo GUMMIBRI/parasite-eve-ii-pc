@@ -1,4 +1,7 @@
 #include "fs.h"
+#ifdef __psyz
+#include "port/backgrounds.h"
+#endif
 
 #include <psyz.h>
 #include <libgte.h>
@@ -1089,6 +1092,38 @@ static inline void _streamUploadFrameStrips(RECT* uploadRect, u32 vramX, u32 vra
     }
 }
 
+#ifdef __psyz
+int streamGetPartialMovieRect(int rect[4])
+{
+    if (!gGameMainPersistentState.movieStreamActive ||
+        _gStreamMovieUploadMode == STREAM_MOVIE_UPLOAD_FIXED_VRAM ||
+        _gStreamMovieDisplayMode == STREAM_MOVIE_DISPLAY_RGB24 ||
+        !gStreamMovieWidthPixels || !gStreamMovieHeightRows ||
+        _gStreamMovieVramX + gStreamMovieWidthPixels > FILE_SYSTEM_IMAGE_WIDTH ||
+        _gStreamMovieVramY + gStreamMovieHeightRows > FILE_SYSTEM_IMAGE_HEIGHT ||
+        (gStreamMovieWidthPixels == FILE_SYSTEM_IMAGE_WIDTH &&
+         gStreamMovieHeightRows == FILE_SYSTEM_IMAGE_HEIGHT))
+        return 0;
+    rect[0]=_gStreamMovieVramX; rect[1]=_gStreamMovieVramY;
+    rect[2]=gStreamMovieWidthPixels; rect[3]=gStreamMovieHeightRows;
+    return 1;
+}
+
+int streamMovieRequiresNativeBackground(void)
+{
+    int rect[4];
+    if (!gGameMainPersistentState.movieStreamActive || streamGetPartialMovieRect(rect))
+        return 0;
+
+    // Texture-only streams to the right of both framebuffers leave the still visible.
+    return _gStreamMovieUploadMode != STREAM_MOVIE_UPLOAD_FIXED_VRAM ||
+           _gStreamMovieDisplayMode == STREAM_MOVIE_DISPLAY_RGB24 ||
+           _gStreamMovieVramX < FILE_SYSTEM_IMAGE_WIDTH ||
+           _gStreamMovieVramX + gStreamMovieWidthPixels > 1024 ||
+           _gStreamMovieVramY + gStreamMovieHeightRows > 512;
+}
+#endif
+
 void streamPresentMovieFrame(void)
 {
     enum {
@@ -1131,6 +1166,13 @@ void streamPresentMovieFrame(void)
             }
             MoveImage(&presentRect, _gStreamMovieVramX, drawBufferY + _gStreamMovieVramY);
         }
+#ifdef __psyz
+        if(_gStreamMovieUploadMode!=STREAM_MOVIE_UPLOAD_FIXED_VRAM &&
+           _gStreamMovieDisplayMode!=STREAM_MOVIE_DISPLAY_RGB24)
+            peBackgroundPresentMovie(gDisplayState.drawBuffer ? DISPLAY_BUFFER_STRIDE_ROWS : 0,
+                                     _gStreamMovieVramX,_gStreamMovieVramY,
+                                     gStreamMovieWidthPixels,gStreamMovieHeightRows);
+#endif
     }
 }
 

@@ -2211,6 +2211,37 @@ void shelterB2MainCorridorRoomTask(Task* task)
     states.funcs[task->state](task);
 }
 
+#ifdef __psyz
+#include <psyz/gpu.h>
+
+// The near lip crosses the left water strip in camera 5. Its native foreground
+// sprites end at the 4:3 boundary. Clip the submerged edge to the projected
+// lip and interpolate the strip colour at the new endpoints.
+static void _clipWaterAtWalkway(s16* x, s16* y, s16 seamX, s16 seamY,
+                                u8* red, u8* green, u8* blue)
+{
+    int from = 6 * *y - *x - 663;
+    int to = 6 * seamY - seamX - 663;
+    if (from <= 0 || to >= 0) return;
+    int span = from - to;
+    *x += (seamX - *x) * from / span;
+    *y += (seamY - *y) * from / span;
+    *red += (32 - *red) * from / span;
+    *green += (32 - *green) * from / span;
+    *blue += (32 - *blue) * from / span;
+}
+
+static void _clipCorridorWaterEdge(POLY_G4* quad)
+{
+    _clipWaterAtWalkway(&quad->x0, &quad->y0, quad->x2, quad->y2, &quad->r0, &quad->g0, &quad->b0);
+    _clipWaterAtWalkway(&quad->x1, &quad->y1, quad->x3, quad->y3, &quad->r1, &quad->g1, &quad->b1);
+}
+#define WATER_WAVE_STRIPS_CLIP_FIRST(quad) do { \
+    if (location->view == 5 && surface == &_gShelterB2MainCorridorWaterWaveSurfaces[3] && Psyz_VideoGetWidescreen()) \
+        _clipCorridorWaterEdge(quad); \
+} while (0)
+#endif
+
 /// Selects the drawer's actor-load cursor reset and corridor view exclusions.
 #define WATER_WAVE_STRIPS_RESET_ACTOR_LOAD_CURSOR 1
 /// Binds the readable four-rectangle list, including its in-bounds terminator.
